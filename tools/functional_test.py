@@ -150,15 +150,18 @@ qapp.processEvents()
 
 # --- 封锁时间 / 到期时间 ---
 old_admin = core.is_admin
-old_block = core.firewall_block
-old_unblock = core.firewall_unblock
+old_scope = core.firewall_set_scope
+scope_calls = []
+def fake_scope(addrs):
+    scope_calls.append(list(addrs))
+    return True, ""
 core.is_admin = lambda: True
-core.firewall_block = lambda addr: (True, "")
-core.firewall_unblock = lambda addr: (True, "")
+core.firewall_set_scope = fake_scope
 try:
     window.log_edit.clear()
     ok, msg = window.submit_new_entry("block", "203.0.113.50", "时间测试", 30)
     check("管理员下可新增半小时封锁", ok, msg)
+    check("新增封锁写入合并作用域", scope_calls and "203.0.113.50" in scope_calls[-1], scope_calls[-1] if scope_calls else [])
     entry = window.store.find_entry("block", "203.0.113.50")
     check("封锁记录含封锁时间", bool(entry and entry.get("added")), entry)
     check("封锁记录含到期时间", bool(entry and entry.get("expires")), entry)
@@ -189,7 +192,12 @@ try:
                       - datetime.fromisoformat(auto_entry["added"])).total_seconds() / 60
         check("自动封锁按设置只封锁 1 天", 1439 <= auto_delta <= 1441,
               "%s -> %s" % (auto_entry["added"], auto_entry["expires"]))
+    check("自动封锁后作用域包含全部地址",
+          scope_calls and "203.0.113.50" in scope_calls[-1] and "203.0.113.51" in scope_calls[-1],
+          scope_calls[-1] if scope_calls else [])
     window.manager.unblock("203.0.113.51", silent=True)
+    check("解封后作用域收缩", scope_calls and "203.0.113.51" not in scope_calls[-1],
+          scope_calls[-1] if scope_calls else [])
 
     tmp_block = os.path.join(tempfile.gettempdir(), "ipab_export_block.csv")
     ok, msg = window.export_list("block", tmp_block)
@@ -201,12 +209,14 @@ try:
     os.remove(tmp_block)
 
     window.manager.unblock("203.0.113.50", silent=True)
+    check("最后一条解封后作用域为空", scope_calls and scope_calls[-1] == [], scope_calls[-1] if scope_calls else [])
 finally:
     core.is_admin = old_admin
-    core.firewall_block = old_block
-    core.firewall_unblock = old_unblock
+    core.firewall_set_scope = old_scope
 
 # --- 到期解封 ---
+old_exp_scope = core.firewall_set_scope
+core.firewall_set_scope = lambda addrs: (True, "")
 with window.store.lock:
     window.store.data["block"].append({
         "addr": "198.51.100.55", "note": "到期测试", "source": "自动封锁",
@@ -214,6 +224,7 @@ with window.store.lock:
     })
     window.store.save()
 window.manager.expire_due()
+core.firewall_set_scope = old_exp_scope
 check("到期条目被清理", window.store.find_entry("block", "198.51.100.55") is None)
 
 # --- 失败登录统计与阈值 ---
@@ -319,26 +330,44 @@ check("配置损坏时回退备份",
       bool(store_c.load_note) and store_c.data["auto"]["attempts"] == 9, store_c.load_note)
 core.CONFIG_FILE.write_bytes(bak_bytes)
 
-# --- 遗留防火墙规则认领（不删除用户已有封锁） ---
+# --- 遗留防火墙规则认领与合并清理 ---
 old_admin = core.is_admin
-old_fw = core.firewall_block
+old_detail = core.firewall_rules_detail
+old_scope = core.firewall_set_scope
+old_delete = core.firewall_delete_rules
 core.is_admin = lambda: True
-core.firewall_block = lambda addr: (True, "")
+detail = {
+    "IPAutoBlock_In_198_51_100_77": "198.51.100.77/32",
+    "IPAutoBlock_Out_198_51_100_77": "198.51.100.77/32",
+    "IPAutoBlock_In_198_51_100_78": "198.51.100.78/32",
+    "IPAutoBlock_Out_198_51_100_78": "198.51.100.78/32",
+    "IPAutoBlock_In_ANY": "Any",
+}
+core.firewall_rules_detail = lambda: dict(detail)
+scope_calls = []
+core.firewall_set_scope = lambda addrs: (scope_calls.append(list(addrs)), (True, ""))[1]
+deleted = []
+core.firewall_delete_rules = lambda names: (deleted.extend(names), (True, ""))[1]
 try:
-    adopted = window.manager.adopt_legacy_rules({
-        "IPAutoBlock_In_198_51_100_77": "198.51.100.77",
-        "IPAutoBlock_Out_198_51_100_77": "198.51.100.77",
-    })
+    adopted = window.manager.adopt_legacy_rules(detail)
     entries = [b for b in window.store.cfg["block"] if b["addr"] == "198.51.100.77"]
-    check("遗留规则被认领为封锁", adopted == ["198.51.100.77"], adopted)
+    check("遗留规则被认领为封锁", adopted == ["198.51.100.77", "198.51.100.78"], adopted)
     check("认领记录带恢复来源", bool(entries) and entries[0]["source"] == "恢复", entries)
-    again = window.manager.adopt_legacy_rules({
-        "IPAutoBlock_In_198_51_100_77": "198.51.100.77",
-    })
+    again = window.manager.adopt_legacy_rules(detail)
     check("已认领规则不重复加入", again == [], again)
+    window.manager.reconcile()
+    check("升级后作用域包含旧规则地址",
+          "198.51.100.77" in scope_calls[-1] and "198.51.100.78" in scope_calls[-1], scope_calls[-1])
+    check("旧版按 IP 规则被批量清理", all(n in deleted for n in (
+        "IPAutoBlock_In_198_51_100_77", "IPAutoBlock_Out_198_51_100_77",
+        "IPAutoBlock_In_198_51_100_78", "IPAutoBlock_Out_198_51_100_78")), deleted)
+    check("无法识别的遗留规则不删除", "IPAutoBlock_In_ANY" not in deleted, deleted)
 finally:
     core.is_admin = old_admin
-    core.firewall_block = old_fw
+    core.firewall_rules_detail = old_detail
+    core.firewall_set_scope = old_scope
+    core.firewall_delete_rules = old_delete
+    window.store.remove_entries("block", ["198.51.100.77", "198.51.100.78"])
 
 # 临时目录由 atexit 清理，这里只停止后台线程
 window.manager.stop()

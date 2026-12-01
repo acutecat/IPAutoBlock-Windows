@@ -833,7 +833,9 @@ class App(QMainWindow):
             if self.store.find_entry("allow", addr):
                 return False, "该地址已在允许名单中"
             if self.store.find_entry("block", addr):
-                self.manager.unblock(addr)
+                ok, msg = self.manager.unblock(addr)
+                if not ok:
+                    return False, msg
             self.store.add_entry("allow", {"addr": addr, "note": note,
                                            "added": core.now_str("%Y-%m-%d %H:%M")})
             self.append_log("[允许] %s 已加入允许名单" % addr)
@@ -849,7 +851,10 @@ class App(QMainWindow):
             self.store.remove_entry("allow", addr)
             self.append_log("[允许] %s 已从允许名单移除" % addr)
         else:
-            self.manager.unblock(addr)
+            ok, msg = self.manager.unblock(addr)
+            if not ok:
+                QMessageBox.warning(self, "解封失败", msg)
+                return False
         return True
 
     def export_list(self, kind, path):

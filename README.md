@@ -1,10 +1,10 @@
 # IP 自动封锁（Windows 版）
 
-![version](https://img.shields.io/badge/version-v1.0.0-1f6fd0)
+![version](https://img.shields.io/badge/version-v1.1.0-1f6fd0)
 ![CI](https://github.com/acutecat/IPAutoBlock-Windows/actions/workflows/ci.yml/badge.svg?branch=dev)
 ![release](https://img.shields.io/github/v/release/acutecat/IPAutoBlock-Windows?label=release)
 
-当前版本 **v1.0.0**。`main` 是稳定分支，`dev` 是开发分支；稳定版 exe 见 [Releases](https://github.com/acutecat/IPAutoBlock-Windows/releases/latest)，分支与发版规则见 [BRANCHING.md](BRANCHING.md)。
+当前版本 **v1.1.0**。`main` 是稳定分支，`dev` 是开发分支；稳定版 exe 见 [Releases](https://github.com/acutecat/IPAutoBlock-Windows/releases/latest)，分支与发版规则见 [BRANCHING.md](BRANCHING.md)。
 
 复刻群晖 DSM「自动封锁 / 拒绝服务（DoS）保护」模块的 Windows 工具。监视 Windows 安全日志中的登录失败事件，在设定时间内失败次数超阈值的来源 IP 会被自动写入 Windows 防火墙阻止规则，并按设定时长自动解封。
 
@@ -58,16 +58,9 @@
 
    **启动回溯**：程序启动时会把这个窗口内已经发生的失败事件一并计入，所以"重启前的攻击"同样能被识别和封锁，不再像早期版本那样把历史当成基线丢弃。
 
-2. 达到阈值（且不在允许名单、不是本机 IP、未被封锁）时，调用：
+2. 防火墙里始终只有两条固定规则：`IPAutoBlock_Block_In` 和 `IPAutoBlock_Block_Out`。所有被封锁地址都放在这两条规则的 `RemoteAddress` 作用域里；新增封锁、手动解封、到期解封都只更新作用域，不再创建或删除单 IP 规则。规则数量恒为 2，不随封锁地址增长。
 
-   ```
-   netsh advfirewall firewall add rule name=IPAutoBlock_In_<IP> dir=in action=block remoteip=<IP> ...
-   netsh advfirewall firewall add rule name=IPAutoBlock_Out_<IP> dir=out action=block remoteip=<IP> ...
-   ```
-
-   入站与出站各一条规则，规则名统一以 `IPAutoBlock_` 开头，不会影响系统或其他软件的防火墙规则。
-
-3. 每条封锁记录同时保存「封锁时间」（`added`，精确到秒）和「到期时间」（`expires`，永久封锁为空）；运行日志会写成 `[封锁] IP（来源），封锁时间 2026-11-25 14:00:00，到期时间 2026-11-25 14:30:00，时长 30 分钟`，永久封锁则显示 `永久封锁`。后台每 30 秒检查一次，到期自动删除规则并移出封锁名单，解封日志也会带原封锁时间。
+3. 每条封锁记录同时保存「封锁时间」（`added`，精确到秒）和「到期时间」（`expires`，永久封锁为空）；运行日志会写成 `[封锁] IP（来源），封锁时间 2026-11-25 14:00:00，到期时间 2026-11-25 14:30:00，时长 30 分钟`，永久封锁则显示 `永久封锁`。后台每 30 秒检查一次，到期后从作用域移除并移出封锁名单，解封日志也会带原封锁时间。
 
 4. DoS 保护：每 3 秒采样 `netstat -ano -p TCP`，统计单个远端 IP 的并发 TCP 连接数，超过阈值即临时封锁。Windows 防火墙没有 DSM 的 SYN 泛洪计数接口，故用并发连接数近似。
 
@@ -91,7 +84,7 @@
 - 封锁过期统一按天保存；旧版配置里的 `auto.expiry_minutes` 会向上换算成 `auto.days`，例如 43200 分钟升级后为 30 天；旧封锁记录里的封锁/到期时间原样保留。
 - 每次启动会把当前配置快照到 `%APPDATA%\IPAutoBlock\backups\config-<时间>.json`，保留最近 10 份；每次保存前还会留一份 `config.json.bak`。
 - 主配置损坏（JSON 读不出）时自动回退到 `config.json.bak`，运行日志里会提示已从备份恢复。
-- 更关键的一层保护：如果配置里的封锁名单为空、但防火墙里仍有 `IPAutoBlock_*` 规则（例如旧版本遗留、配置被误删），新版会把它们**认领回封锁名单**（来源标记为「恢复」，永久生效），而不是像旧版那样当成孤儿规则删掉。可在「允许 / 封锁名单 → 封锁名单」里看到并手动解除。
+- 更关键的一层保护：升级到 1.1 时，如果防火墙里仍有旧版 `IPAutoBlock_In_*` / `IPAutoBlock_Out_*` 单 IP 规则，新版会把可识别的地址**认领回封锁名单**（来源标记为「恢复」），写入两条合并规则后再批量清理旧规则；无法识别远端地址的旧规则会保留并记录警告。
 - 想彻底重置：先删规则，再删配置目录，否则下次启动会按照规则把名单认领回来：
 
   ```powershell
@@ -104,7 +97,7 @@
 - 配置：`%APPDATA%\IPAutoBlock\config.json`
 - 配置备份：`%APPDATA%\IPAutoBlock\backups\config-*.json`（最近 10 份）、`config.json.bak`
 - 日志：`%APPDATA%\IPAutoBlock\logs\app.log`
-- 防火墙规则：`IPAutoBlock_In_*` / `IPAutoBlock_Out_*`
+- 防火墙规则：`IPAutoBlock_Block_In` / `IPAutoBlock_Block_Out`（升级完成后旧版 `IPAutoBlock_In_*` / `IPAutoBlock_Out_*` 会被清理）
 
 完全清理（管理员 PowerShell）：
 
@@ -182,13 +175,13 @@ wevtutil qe Security "/q:*[System[(EventID=4625 or EventID=4771) and TimeCreated
 - 只统计安全日志中带来源 IP 的失败事件；控制台本地登录失败通常为 `-`，不会触发封锁。
 - 读取安全日志依赖「审核登录事件」策略；默认域/本地策略一般已开启登录失败审核，若日志里没有 4625，可在 `secpol.msc` 中开启「审核登录事件 - 失败」。
 - DoS 检测基于 `netstat` 采样，属于近似实现，阈值建议结合实际业务压测调整。
-- 防火墙规则为「阻止该 IP 的全部入站/出站流量」，与群晖一致；如需只拦某个端口，请改用其他工具。
+- 防火墙用两条合并规则覆盖全部封锁地址的入站/出站流量，与群晖一致；如需只拦某个端口，请改用其他工具。
 - 托盘依赖 Windows 资源管理器（Explorer）的通知区域；Server Core / 无桌面的会话里没有托盘，此时关闭窗口会直接退出程序，后台常驻请配合「开机自启动」或 `--minimized`。
 
 ## 安全提示
 
 - 首次使用建议先把管理终端的 IP 加入允许名单，再启用自动封锁。
-- 程序不会修改非 `IPAutoBlock_` 前缀的规则；但仍建议在服务器上操作前先了解防火墙现状。
+- 程序只修改 `IPAutoBlock_Block_In` / `IPAutoBlock_Block_Out` 两条规则，并清理旧版 `IPAutoBlock_In_*` / `IPAutoBlock_Out_*` 规则；不会修改其他防火墙规则。
 
 ## 版权与使用限制
 

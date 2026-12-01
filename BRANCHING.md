@@ -34,6 +34,7 @@
 - [ ] 允许名单、封锁名单、搜索、CSV 导出正常；
 - [ ] 托盘、关于窗口、版本号显示正常；
 - [ ] 配置损坏回退、旧防火墙规则认领正常；
+- [ ] 防火墙规则固定为 2 条，新增/解封只改作用域，旧单 IP 规则完成清理；
 - [ ] `tools/functional_test.py` 全部 PASS。
 
 任何一项不通过，都留在 `dev` 修，不合并到 `main`。
@@ -44,8 +45,8 @@
   1. 再跑一遍完整测试（不通过不构建）；
   2. 用 PyInstaller 构建单文件 `IPAutoBlock.exe`；
   3. 上传构建产物；
-  4. 以 `version.py` 的版本号创建 GitHub Release，例如 `v1.0.0`；
-  5. 把 `IPAutoBlock-v1.0.0.exe` 挂到 Release，并写入 SHA256。
+  4. 以 `version.py` 的版本号创建 GitHub Release，例如 `v1.1.0`；
+  5. 把 `IPAutoBlock-v1.1.0.exe` 挂到 Release，并写入 SHA256。
 - 版本号只有一个来源：`version.py` 的 `APP_VERSION`。改版本只改这一处。
 - 已经存在的同版本 Release 会覆盖 exe 资产并更新说明，不会重复创建。
 
