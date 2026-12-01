@@ -1,10 +1,10 @@
 # IP 自动封锁（Windows 版）
 
-![version](https://img.shields.io/badge/version-v1.1.0-1f6fd0)
+![version](https://img.shields.io/badge/version-v1.1.1-1f6fd0)
 ![CI](https://github.com/acutecat/IPAutoBlock-Windows/actions/workflows/ci.yml/badge.svg?branch=dev)
 ![release](https://img.shields.io/github/v/release/acutecat/IPAutoBlock-Windows?label=release)
 
-当前版本 **v1.1.0**。`main` 是稳定分支，`dev` 是开发分支；稳定版 exe 见 [Releases](https://github.com/acutecat/IPAutoBlock-Windows/releases/latest)，分支与发版规则见 [BRANCHING.md](BRANCHING.md)。
+当前版本 **v1.1.1**。`main` 是稳定分支，`dev` 是开发分支；稳定版 exe 见 [Releases](https://github.com/acutecat/IPAutoBlock-Windows/releases/latest)，分支与发版规则见 [BRANCHING.md](BRANCHING.md)。
 
 复刻群晖 DSM「自动封锁 / 拒绝服务（DoS）保护」模块的 Windows 工具。监视 Windows 安全日志中的登录失败事件，在设定时间内失败次数超阈值的来源 IP 会被自动写入 Windows 防火墙阻止规则，并按设定时长自动解封。
 
