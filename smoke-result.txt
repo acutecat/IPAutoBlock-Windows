@@ -1,5 +1,10 @@
-Traceback (most recent call last):
-  File "D:\a\IPAutoBlock-Windows\IPAutoBlock-Windows\tools\firewall_smoke.py", line 4, in <module>
-    import core
-ModuleNotFoundError: No module named 'core'
-EXIT_CODE=1
+create/set 382: True 
+IPAutoBlock_Block_In valid= 382 invalid= []
+IPAutoBlock_Block_Out valid= 382 invalid= []
+shrink to 381: True 
+IPAutoBlock_Block_In after shrink= 381
+IPAutoBlock_Block_Out after shrink= 381
+remove empty: True 
+remaining merged rules: set()
+FIREWALL SMOKE PASS
+EXIT_CODE=0
