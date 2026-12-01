@@ -1,5 +1,8 @@
 """一次性烟雾测试：在真实 Windows 上验证两条合并规则的作用域读写。"""
+import os
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import core
 
