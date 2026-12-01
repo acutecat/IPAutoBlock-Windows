@@ -21,7 +21,7 @@ jobs:
         run: |
           import base64
           from pathlib import Path
-          old = base64.b64decode("ICAgICAgICBsaW5lID0gcmF3LnN0cmlwKCkucmVwbGFjZSgi77yaIiwgIjoiKQogICAgICAgIGxvdyA9IGxpbmUubG93ZXIoKQogICAgICAgIGlmIGxvdy5zdGFydHN3aXRoKCJydWxlIG5hbWU6Iikgb3IgbG93LnN0YXJ0c3dpdGgoIuinhOWImeWQjeensDoiKToKICAgICAgICAgICAgbmFtZSA9IGxpbmUuc3BsaXQoIjoiLCAxKVsxXS5zdHJpcCgpCiAgICAgICAgICAgIGlmIG5hbWU6CiAgICAgICAgICAgICAgICBkZXRhaWwuc2V0ZGVmYXVsdChuYW1lLCAiIikKICAgICAgICAgICAgY29udGludWUKICAgICAgICBpZiBuYW1lIGFuZCAobG93LnN0YXJ0c3dpdGgoInJlbW90ZWlwOiIpIG9yIGxvdy5zdGFydHN3aXRoKCJyZW1vdGUgaXA6IikKICAgICAgICAgICAgICAgICAgICAgb3IgbG93LnN0YXJ0c3dpdGgoi6L+c56iLIGlwOiIpKToK").decode()
+          old = base64.b64decode("ICAgICAgICBsaW5lID0gcmF3LnN0cmlwKCkucmVwbGFjZSgi77yaIiwgIjoiKQogICAgICAgIGxvdyA9IGxpbmUubG93ZXIoKQogICAgICAgIGlmIGxvdy5zdGFydHN3aXRoKCJydWxlIG5hbWU6Iikgb3IgbG93LnN0YXJ0c3dpdGgoIuinhOWImeWQjeensDoiKToKICAgICAgICAgICAgbmFtZSA9IGxpbmUuc3BsaXQoIjoiLCAxKVsxXS5zdHJpcCgpCiAgICAgICAgICAgIGlmIG5hbWU6CiAgICAgICAgICAgICAgICBkZXRhaWwuc2V0ZGVmYXVsdChuYW1lLCAiIikKICAgICAgICAgICAgY29udGludWUKICAgICAgICBpZiBuYW1lIGFuZCAobG93LnN0YXJ0c3dpdGgoInJlbW90ZWlwOiIpIG9yIGxvdy5zdGFydHN3aXRoKCJyZW1vdGUgaXA6IikKICAgICAgICAgICAgICAgICAgICAgb3IgbG93LnN0YXJ0c3dpdGgoIui/nOeoiyBpcDoiKSk6Cg==").decode()
           new = base64.b64decode("ICAgICAgICBsaW5lID0gcmF3LnN0cmlwKCkucmVwbGFjZSgi77yaIiwgIjoiKQogICAgICAgICMgbmV0c2gg55qE5Lit6Iux5paH5qCH562+56m65qC85LiN5LiA6Ie077yIUmVtb3RlIElQIC8g6L+c56iLSVAgLyDov5znqIsgSVDvvInvvIznu5/kuIDljrvmjonnqbrnmb3lho3ljLnphY0KICAgICAgICBjb21wYWN0ID0gcmUuc3ViKHIiXHMrIiwgIiIsIGxpbmUpLmxvd2VyKCkKICAgICAgICBpZiBjb21wYWN0LnN0YXJ0c3dpdGgoInJ1bGVuYW1lOiIpIG9yIGNvbXBhY3Quc3RhcnRzd2l0aCgi6KeE5YiZ5ZCN56ewOiIpOgogICAgICAgICAgICBuYW1lID0gbGluZS5zcGxpdCgiOiIsIDEpWzFdLnN0cmlwKCkKICAgICAgICAgICAgaWYgbmFtZToKICAgICAgICAgICAgICAgIGRldGFpbC5zZXRkZWZhdWx0KG5hbWUsICIiKQogICAgICAgICAgICBjb250aW51ZQogICAgICAgIGlmIG5hbWUgYW5kIChjb21wYWN0LnN0YXJ0c3dpdGgoInJlbW90ZWlwOiIpIG9yIGNvbXBhY3Quc3RhcnRzd2l0aCgi6L+c56iLaXA6IikpOgo=").decode()
           p = Path("core.py")
           s = p.read_text(encoding="utf-8")
@@ -37,6 +37,6 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add core.py
-          git diff --cached --quiet && exit 0
+          if git diff --cached --quiet; then exit 0; fi
           git commit -m "core: 兼容 netsh 中英文标签空格"
           git push
