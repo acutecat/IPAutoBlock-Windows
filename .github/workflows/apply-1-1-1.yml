@@ -1,0 +1,39 @@
+name: Apply 1.1.1
+
+on:
+  push:
+    paths:
+      - .github/workflows/apply-1-1-1.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+
+      - name: Download 1.1.1 sources
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://aka.doubaocdn.com/s/Rv3TLn8AxQ" -o core.py
+          curl -fsSL "https://aka.doubaocdn.com/s/3mBjLqaz6F" -o main.py
+          curl -fsSL "https://aka.doubaocdn.com/s/VVT6oEaV8C" -o version.py
+          curl -fsSL "https://aka.doubaocdn.com/s/8oULCkGGM0" -o tools/functional_test.py
+
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          git config user.name "acutecat"
+          git config user.email "33690786+acutecat@users.noreply.github.com"
+          git add core.py main.py version.py tools/functional_test.py
+          if git diff --cached --quiet; then
+            echo "No source changes to commit"
+            exit 0
+          fi
+          git commit -m "优化名单操作响应：防火墙同步改为后台合并写入（1.1.1）"
+          git push origin HEAD:dev
