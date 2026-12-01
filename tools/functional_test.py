@@ -161,6 +161,7 @@ try:
     window.log_edit.clear()
     ok, msg = window.submit_new_entry("block", "203.0.113.50", "时间测试", 30)
     check("管理员下可新增半小时封锁", ok, msg)
+    window.manager.flush_sync()
     check("新增封锁写入合并作用域", scope_calls and "203.0.113.50" in scope_calls[-1], scope_calls[-1] if scope_calls else [])
     entry = window.store.find_entry("block", "203.0.113.50")
     check("封锁记录含封锁时间", bool(entry and entry.get("added")), entry)
@@ -186,6 +187,7 @@ try:
     window.store.save()
     created = window.manager.auto_block("203.0.113.51", "联动测试")
     check("自动封锁按设置生成", created)
+    window.manager.flush_sync()
     auto_entry = window.store.find_entry("block", "203.0.113.51")
     if auto_entry and auto_entry.get("expires"):
         auto_delta = (datetime.fromisoformat(auto_entry["expires"])
@@ -196,6 +198,7 @@ try:
           scope_calls and "203.0.113.50" in scope_calls[-1] and "203.0.113.51" in scope_calls[-1],
           scope_calls[-1] if scope_calls else [])
     window.manager.unblock("203.0.113.51", silent=True)
+    window.manager.flush_sync()
     check("解封后作用域收缩", scope_calls and "203.0.113.51" not in scope_calls[-1],
           scope_calls[-1] if scope_calls else [])
 
@@ -209,6 +212,7 @@ try:
     os.remove(tmp_block)
 
     window.manager.unblock("203.0.113.50", silent=True)
+    window.manager.flush_sync()
     check("最后一条解封后作用域为空", scope_calls and scope_calls[-1] == [], scope_calls[-1] if scope_calls else [])
 finally:
     core.is_admin = old_admin
@@ -224,6 +228,7 @@ with window.store.lock:
     })
     window.store.save()
 window.manager.expire_due()
+window.manager.flush_sync()
 core.firewall_set_scope = old_exp_scope
 check("到期条目被清理", window.store.find_entry("block", "198.51.100.55") is None)
 

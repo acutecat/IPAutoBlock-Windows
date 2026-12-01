@@ -49,7 +49,8 @@ class App(QMainWindow):
         self.bridge.log.connect(self.append_log)
         self.bridge.changed.connect(self.on_manager_change)
         self.bridge.failures.connect(self.show_failures)
-        self.manager = core.Manager(self.store, log_cb=self.bridge.log.emit)
+        self.manager = core.Manager(self.store, log_cb=self.bridge.log.emit,
+                                    async_firewall=True)
         self.manager.set_change_callback(lambda: self.bridge.changed.emit())
         self.list_window = None
         self.fail_events = []

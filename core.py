@@ -400,15 +400,23 @@ def firewall_set_scope(addrs):
         "  @{ Name = %s; Direction = 'Inbound' }," % _ps_literal(specs[0][0]),
         "  @{ Name = %s; Direction = 'Outbound' }" % _ps_literal(specs[1][0]),
         ")",
-        "foreach ($spec in $specs) {",
-        "  $rule = Get-NetFirewallRule -Name $spec.Name -ErrorAction SilentlyContinue | Select-Object -First 1",
-        "  if ($rule) {",
-        "    Set-NetFirewallRule -Name $rule.Name -Enabled True -Direction $spec.Direction "
+        "$names = @(%s, %s)" % (_ps_literal(specs[0][0]), _ps_literal(specs[1][0])),
+        "$existing = @(Get-NetFirewallRule -Name $names -ErrorAction SilentlyContinue)",
+        "if ($existing.Count -eq 2) {",
+        "  Set-NetFirewallRule -Name $names -Enabled True -Action Block -Profile Any "
+        "-RemoteAddress $ips",
+        "} else {",
+        "  foreach ($spec in $specs) {",
+        "    $rule = Get-NetFirewallRule -Name $spec.Name -ErrorAction SilentlyContinue "
+        "| Select-Object -First 1",
+        "    if ($rule) {",
+        "      Set-NetFirewallRule -Name $rule.Name -Enabled True -Direction $spec.Direction "
         "-Action Block -Profile Any -RemoteAddress $ips",
-        "  } else {",
-        "    New-NetFirewallRule -Name $spec.Name -DisplayName $spec.Name "
+        "    } else {",
+        "      New-NetFirewallRule -Name $spec.Name -DisplayName $spec.Name "
         "-Direction $spec.Direction -Action Block -Enabled True -Profile Any "
         "-RemoteAddress $ips | Out-Null",
+        "    }",
         "  }",
         "}",
     ]
@@ -755,7 +763,7 @@ class DosGuard(threading.Thread):
 
 # ---------------------------------------------------------------- 管理器
 class Manager:
-    def __init__(self, store: Store, log_cb=None):
+    def __init__(self, store: Store, log_cb=None, async_firewall: bool = False):
         self.store = store
         self.log_cb = log_cb or (lambda msg: None)
         self.lock = threading.RLock()
@@ -765,6 +773,12 @@ class Manager:
         self._dos_alerted = {}
         self.last_check = None
         self._change_cb = None
+        self.async_firewall = bool(async_firewall)
+        self._firewall_lock = threading.RLock()
+        self._sync_event = threading.Event()
+        self._sync_cond = threading.Condition()
+        self._sync_busy = False
+        self._sync_thread = None
         self.watcher = SecurityWatcher(self)
         self.dos = DosGuard(self)
         self._sweeper = threading.Thread(target=self._sweep_loop, daemon=True, name="ExpirySweeper")
@@ -789,6 +803,8 @@ class Manager:
     # ---- 启动 / 停止 ----
     def start(self):
         self.refresh_local_ips()
+        if self.async_firewall:
+            self._ensure_sync_worker()
         if not self.watcher.is_alive():
             self.watcher.start()
         if not self.dos.is_alive():
@@ -800,6 +816,7 @@ class Manager:
         self.watcher.stop_event.set()
         self.dos.stop_event.set()
         self.watcher.wake.set()
+        self._sync_event.set()
 
     # ---- 本机地址 ----
     def refresh_local_ips(self):
@@ -864,7 +881,68 @@ class Manager:
             addr = (item or {}).get("addr")
             if addr and addr not in addrs:
                 addrs.append(addr)
-        return firewall_set_scope(addrs)
+        with self._firewall_lock:
+            return firewall_set_scope(addrs)
+
+    def _ensure_sync_worker(self):
+        if not self.async_firewall:
+            return
+        with self._sync_cond:
+            if self._sync_thread and self._sync_thread.is_alive():
+                return
+            self._sync_thread = threading.Thread(
+                target=self._sync_loop, daemon=True, name="FirewallSync")
+            self._sync_thread.start()
+
+    def request_sync(self):
+        """非阻塞地请求同步；短时间内的多次请求会合并成一次写入。"""
+        if not self.async_firewall:
+            return
+        self._ensure_sync_worker()
+        self._sync_event.set()
+
+    def _sync_loop(self):
+        while not self.watcher.stop_event.is_set():
+            if not self._sync_event.wait(1.0):
+                continue
+            if self.watcher.stop_event.is_set():
+                break
+            # 合并连续操作，避免一次批量封锁触发 N 次 PowerShell
+            time.sleep(0.4)
+            self._sync_event.clear()
+            with self._sync_cond:
+                self._sync_busy = True
+            try:
+                ok, msg = self._sync_firewall()
+                if not ok:
+                    self.log("[错误] 防火墙作用域更新失败：%s" % msg)
+            except Exception as exc:                            # pragma: no cover
+                self.log("[错误] 防火墙作用域更新异常：%s" % exc)
+            finally:
+                with self._sync_cond:
+                    self._sync_busy = False
+                    self._sync_cond.notify_all()
+
+    def flush_sync(self, timeout: float = 60.0):
+        """等待异步同步完成，供测试或退出前使用。"""
+        if not self.async_firewall:
+            return True, ""
+        self.request_sync()
+        deadline = time.time() + timeout
+        with self._sync_cond:
+            while self._sync_busy or self._sync_event.is_set():
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return False, "等待防火墙同步超时"
+                self._sync_cond.wait(min(0.1, remaining))
+        return True, ""
+
+    def _commit_firewall_change(self):
+        """名单改动后的同步策略：界面线程不等待，后台合并写入。"""
+        if self.async_firewall:
+            self.request_sync()
+            return True, ""
+        return self._sync_firewall()
 
     def block(self, addr: str, note: str = "", source: str = "手动", expires: datetime | None = None):
         """加入封锁名单并更新合并规则作用域，返回 (是否新增, 提示)。"""
@@ -897,7 +975,7 @@ class Manager:
             "expires": expires.isoformat(timespec="seconds") if expires else None,
         }
         self.store.add_entry("block", entry)
-        ok, msg = self._sync_firewall()
+        ok, msg = self._commit_firewall_change()
         if not ok:
             self.store.remove_entry("block", addr)
             self.log("[错误] %s 防火墙规则更新失败：%s" % (addr, msg))
@@ -920,7 +998,7 @@ class Manager:
         if entry is None:
             return True, ""
         self.store.remove_entry("block", addr)
-        ok, msg = self._sync_firewall()
+        ok, msg = self._commit_firewall_change()
         if not ok:
             self.store.add_entries("block", [entry])
             self.log("[错误] %s 防火墙规则更新失败：%s" % (addr, msg))
@@ -991,7 +1069,7 @@ class Manager:
         if not due:
             return False
         removed = self.store.remove_entries("block", [item["addr"] for item in due])
-        ok, msg = self._sync_firewall()
+        ok, msg = self._commit_firewall_change()
         if not ok:
             self.store.add_entries("block", removed)
             self.log("[错误] 到期解封时防火墙规则更新失败：%s" % msg)
@@ -1022,6 +1100,10 @@ class Manager:
     def _reconcile(self):
         if not is_admin():
             return
+        with self._firewall_lock:
+            self._reconcile_locked()
+
+    def _reconcile_locked(self):
         detail = firewall_rules_detail()
         existing = set(detail)
         if not detail:
