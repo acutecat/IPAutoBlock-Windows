@@ -1,0 +1,22 @@
+name: Firewall smoke
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - ".github/workflows/firewall-smoke.yml"
+      - "tools/firewall_smoke.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify merged firewall scope
+        shell: pwsh
+        run: python tools/firewall_smoke.py
