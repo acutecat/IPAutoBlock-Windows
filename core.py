@@ -15,13 +15,17 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-RULE_PREFIX = "IPAutoBlock_"
+RULE_BLOCK_IN = "IPAutoBlock_Block_In"
+RULE_BLOCK_OUT = "IPAutoBlock_Block_Out"
+BLOCK_RULE_NAMES = (RULE_BLOCK_IN, RULE_BLOCK_OUT)
+LEGACY_RULE_PREFIXES = ("IPAutoBlock_In_", "IPAutoBlock_Out_")
 CREATE_NO_WINDOW = 0x08000000
 MUTEX_NAME = "Global\\IPAutoBlock.SingleInstance"
 
@@ -31,7 +35,6 @@ DEFAULT_CONFIG = {
     "dos": {"enabled": False, "interface": "", "threshold": 100, "block_minutes": 30},
     "allow": [],
     "block": [],
-    "rules": {},
     "autostart": False,
 }
 
@@ -181,15 +184,6 @@ def addr_contains(entry: str, ip: str) -> bool:
         return False
 
 
-def _safe_key(addr: str) -> str:
-    return re.sub(r"[^0-9A-Za-z]+", "_", addr).strip("_")
-
-
-def rule_names(addr: str):
-    key = _safe_key(addr)
-    return [RULE_PREFIX + "In_" + key, RULE_PREFIX + "Out_" + key]
-
-
 # ---------------------------------------------------------------- 配置存储
 def _merge(base, patch):
     for k, v in patch.items():
@@ -241,8 +235,8 @@ class Store:
                     for key in ("allow", "block"):
                         if not isinstance(base.get(key), list):
                             base[key] = []
-                    if not isinstance(base.get("rules"), dict):
-                        base["rules"] = {}
+                    # 1.1 起不再保存每 IP 规则名，升级时丢弃旧字段
+                    base.pop("rules", None)
                     # 统一按天保存；旧配置只有 expiry_minutes 时换算成天数
                     raw_auto = raw.get("auto") if isinstance(raw.get("auto"), dict) else {}
                     if "days" not in raw_auto:
@@ -318,50 +312,136 @@ class Store:
                     return True
         return False
 
-    # ---- 规则登记 ----
-    def set_rules(self, addr: str, names):
+    def add_entries(self, kind: str, entries):
+        """批量追加名单记录，只写一次配置文件。返回实际新增的记录。"""
         with self.lock:
-            self.data["rules"][addr] = list(names)
-            self.save()
+            added = []
+            for entry in entries:
+                if any(x.get("addr") == entry.get("addr") for x in self.data[kind]):
+                    continue
+                self.data[kind].append(entry)
+                added.append(copy.deepcopy(entry))
+            if added:
+                self.save()
+            return added
 
-    def drop_rules(self, addr: str):
+    def remove_entries(self, kind: str, addrs):
+        """批量移除名单记录，只写一次配置文件。返回实际移除的记录。"""
         with self.lock:
-            self.data["rules"].pop(addr, None)
-            self.save()
-
-    def known_rule_names(self):
-        with self.lock:
-            out = set()
-            for names in self.data["rules"].values():
-                out.update(names)
-            return out
+            targets = set(addrs)
+            removed = [x for x in self.data[kind] if x.get("addr") in targets]
+            if removed:
+                self.data[kind] = [x for x in self.data[kind] if x.get("addr") not in targets]
+                self.save()
+            return [copy.deepcopy(x) for x in removed]
 
 
 # ---------------------------------------------------------------- 防火墙
-def firewall_block(addr: str):
-    """为地址添加双向阻止规则，返回 (成功, 提示)。"""
-    ok = True
-    msg = ""
-    for name, direction in zip(rule_names(addr), ("in", "out")):
+def _ps_literal(value) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _firewall_script(lines) -> str:
+    head = ["$ErrorActionPreference = 'Stop'"]
+    return "\n".join(head + list(lines)) + "\n"
+
+
+def _run_ps_script(script: str, timeout: int = 180):
+    """把 PowerShell 写入临时 .ps1 再执行，避免地址多时命令行超长。"""
+    path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".ps1", delete=False,
+                                         encoding="utf-8-sig") as fh:
+            fh.write(script)
+            path = fh.name
         rc, out = run_hidden([
-            system_exe("netsh"), "advfirewall", "firewall", "add", "rule",
-            "name=" + name, "dir=" + direction, "action=block",
-            "remoteip=" + addr, "enable=yes", "profile=any", "protocol=any",
+            system_exe("powershell"), "-NoProfile", "-NonInteractive",
+            "-ExecutionPolicy", "Bypass", "-File", path,
+        ], timeout=timeout)
+        return rc == 0, out
+    except Exception as exc:                                      # pragma: no cover
+        return False, str(exc)
+    finally:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def firewall_remove_block_rules():
+    """删除两条合并规则；用于封锁名单为空时清空作用域。"""
+    names = ", ".join(_ps_literal(n) for n in BLOCK_RULE_NAMES)
+    script = _firewall_script([
+        "Remove-NetFirewallRule -Name @(%s) -ErrorAction SilentlyContinue" % names,
+    ])
+    return _run_ps_script(script, timeout=60)
+
+
+def firewall_set_scope(addrs):
+    """把封锁名单整体写进两条固定规则的作用域。
+
+    Windows 防火墙一条规则只能覆盖一个方向，因此固定为入站/出站两条；
+    规则数量恒为 2，新增封锁、手动解封、到期解封都只改 RemoteAddress。
+    """
+    addrs = list(dict.fromkeys(str(a) for a in (addrs or []) if a))
+    if not addrs:
+        return firewall_remove_block_rules()
+    ips = ",\n".join("    " + _ps_literal(a) for a in addrs)
+    specs = (
+        (RULE_BLOCK_IN, "Inbound"),
+        (RULE_BLOCK_OUT, "Outbound"),
+    )
+    lines = [
+        "$ips = @(",
+        ips,
+        ")",
+        "$specs = @(",
+        "  @{ Name = %s; Direction = 'Inbound' }," % _ps_literal(specs[0][0]),
+        "  @{ Name = %s; Direction = 'Outbound' }" % _ps_literal(specs[1][0]),
+        ")",
+        "$names = @(%s, %s)" % (_ps_literal(specs[0][0]), _ps_literal(specs[1][0])),
+        "$existing = @(Get-NetFirewallRule -Name $names -ErrorAction SilentlyContinue)",
+        "if ($existing.Count -eq 2) {",
+        "  Set-NetFirewallRule -Name $names -Enabled True -Action Block -Profile Any "
+        "-RemoteAddress $ips",
+        "} else {",
+        "  foreach ($spec in $specs) {",
+        "    $rule = Get-NetFirewallRule -Name $spec.Name -ErrorAction SilentlyContinue "
+        "| Select-Object -First 1",
+        "    if ($rule) {",
+        "      Set-NetFirewallRule -Name $rule.Name -Enabled True -Direction $spec.Direction "
+        "-Action Block -Profile Any -RemoteAddress $ips",
+        "    } else {",
+        "      New-NetFirewallRule -Name $spec.Name -DisplayName $spec.Name "
+        "-Direction $spec.Direction -Action Block -Enabled True -Profile Any "
+        "-RemoteAddress $ips | Out-Null",
+        "    }",
+        "  }",
+        "}",
+    ]
+    return _run_ps_script(_firewall_script(lines), timeout=240)
+
+
+def firewall_delete_rules(names):
+    """批量删除指定规则，用于升级后清理旧版按 IP 生成的规则。
+
+    Remove-NetFirewallRule 一次传 400 个 DisplayName 会报“配额违规”，
+    因此按 200 条一批执行。
+    """
+    names = [str(n) for n in names if n]
+    if not names:
+        return True, ""
+    for start in range(0, len(names), 200):
+        chunk = names[start:start + 200]
+        script = _firewall_script([
+            "$names = @(%s)" % ", ".join(_ps_literal(n) for n in chunk),
+            "Remove-NetFirewallRule -DisplayName $names -ErrorAction Stop",
         ])
-        if rc != 0:
-            ok = False
-            msg = out or "防火墙规则创建失败"
-    return ok, msg
-
-
-def firewall_unblock(addr: str):
-    for name in rule_names(addr):
-        run_hidden([system_exe("netsh"), "advfirewall", "firewall", "delete", "rule", "name=" + name])
-    return True
-
-
-def firewall_delete_by_name(name: str):
-    run_hidden([system_exe("netsh"), "advfirewall", "firewall", "delete", "rule", "name=" + name])
+        ok, msg = _run_ps_script(script, timeout=240)
+        if not ok:
+            return False, msg
+    return True, ""
 
 
 def firewall_list_our_rules():
@@ -374,28 +454,66 @@ def firewall_list_our_rules():
     names = set()
     for line in out.splitlines():
         line = line.strip()
-        if line.startswith(RULE_PREFIX):
+        if line.startswith("IPAutoBlock_"):
             names.add(line)
     return names
 
 
 def firewall_rules_detail():
-    """返回 {规则名: 远端地址}，用于把遗留规则认领回封锁名单。"""
-    script = ("Get-NetFirewallRule -DisplayName '" + RULE_PREFIX + "*' -ErrorAction SilentlyContinue | "
-              "ForEach-Object { \"$($_.DisplayName)|$((Get-NetFirewallAddressFilter "
-              "-AssociatedNetFirewallRule $_ -ErrorAction SilentlyContinue).RemoteAddress)\" }")
+    """返回 {规则名: 远端地址}。
+
+    使用 netsh 一次读取全部规则，避免逐条调用 Get-NetFirewallAddressFilter
+    在规则很多时超时（764 条约 0.7 秒）。
+    """
     rc, out = run_hidden([
-        system_exe("powershell"), "-NoProfile", "-NonInteractive", "-Command", script,
-    ], timeout=90)
+        system_exe("netsh"), "advfirewall", "firewall", "show", "rule", "name=all",
+    ], timeout=120)
     detail = {}
-    for line in out.splitlines():
-        if "|" not in line:
+    name = ""
+    for raw in out.splitlines():
+        line = raw.strip().replace("：", ":")
+        # netsh 的中英文标签空格不一致（Remote IP / 远程IP / 远程 IP），统一去掉空白再匹配
+        compact = re.sub(r"\s+", "", line).lower()
+        if compact.startswith("rulename:") or compact.startswith("规则名称:"):
+            name = line.split(":", 1)[1].strip()
+            if name:
+                detail.setdefault(name, "")
             continue
-        name, addr = line.split("|", 1)
-        name = name.strip()
-        if name.startswith(RULE_PREFIX):
-            detail[name] = addr.strip()
-    return detail
+        if name and (compact.startswith("remoteip:") or compact.startswith("远程ip:")):
+            value = line.split(":", 1)[1].strip()
+            if value:
+                old = detail.get(name, "")
+                detail[name] = (old + "," + value) if old else value
+    return {k: v for k, v in detail.items() if k.startswith("IPAutoBlock_")}
+
+
+def split_remote_addresses(value):
+    """拆分 netsh 的 RemoteIP 列表，规范 /32、/128 并返回 (有效, 无效)。"""
+    valid = []
+    invalid = []
+    for part in str(value or "").split(","):
+        raw = part.strip()
+        if not raw:
+            continue
+        try:
+            addr = normalize_addr(raw)
+        except AddrError:
+            invalid.append(raw)
+            continue
+        if addr.endswith("/128"):
+            addr = addr[:-4]
+        elif addr.endswith("/32"):
+            try:
+                if ipaddress.ip_address(addr[:-3]).version == 4:
+                    addr = addr[:-3]
+            except ValueError:
+                pass
+        valid.append(addr)
+    return valid, invalid
+
+
+def is_legacy_rule_name(name: str) -> bool:
+    return any(str(name).startswith(prefix) for prefix in LEGACY_RULE_PREFIXES)
 
 
 # ---------------------------------------------------------------- 安全日志
@@ -645,7 +763,7 @@ class DosGuard(threading.Thread):
 
 # ---------------------------------------------------------------- 管理器
 class Manager:
-    def __init__(self, store: Store, log_cb=None):
+    def __init__(self, store: Store, log_cb=None, async_firewall: bool = False):
         self.store = store
         self.log_cb = log_cb or (lambda msg: None)
         self.lock = threading.RLock()
@@ -655,6 +773,12 @@ class Manager:
         self._dos_alerted = {}
         self.last_check = None
         self._change_cb = None
+        self.async_firewall = bool(async_firewall)
+        self._firewall_lock = threading.RLock()
+        self._sync_event = threading.Event()
+        self._sync_cond = threading.Condition()
+        self._sync_busy = False
+        self._sync_thread = None
         self.watcher = SecurityWatcher(self)
         self.dos = DosGuard(self)
         self._sweeper = threading.Thread(target=self._sweep_loop, daemon=True, name="ExpirySweeper")
@@ -679,6 +803,8 @@ class Manager:
     # ---- 启动 / 停止 ----
     def start(self):
         self.refresh_local_ips()
+        if self.async_firewall:
+            self._ensure_sync_worker()
         if not self.watcher.is_alive():
             self.watcher.start()
         if not self.dos.is_alive():
@@ -690,6 +816,7 @@ class Manager:
         self.watcher.stop_event.set()
         self.dos.stop_event.set()
         self.watcher.wake.set()
+        self._sync_event.set()
 
     # ---- 本机地址 ----
     def refresh_local_ips(self):
@@ -747,8 +874,78 @@ class Manager:
             return 0
 
     # ---- 封锁 ----
+    def _sync_firewall(self):
+        """把配置中的全部封锁地址写入两条固定规则的作用域。"""
+        addrs = []
+        for item in self.store.cfg["block"]:
+            addr = (item or {}).get("addr")
+            if addr and addr not in addrs:
+                addrs.append(addr)
+        with self._firewall_lock:
+            return firewall_set_scope(addrs)
+
+    def _ensure_sync_worker(self):
+        if not self.async_firewall:
+            return
+        with self._sync_cond:
+            if self._sync_thread and self._sync_thread.is_alive():
+                return
+            self._sync_thread = threading.Thread(
+                target=self._sync_loop, daemon=True, name="FirewallSync")
+            self._sync_thread.start()
+
+    def request_sync(self):
+        """非阻塞地请求同步；短时间内的多次请求会合并成一次写入。"""
+        if not self.async_firewall:
+            return
+        self._ensure_sync_worker()
+        self._sync_event.set()
+
+    def _sync_loop(self):
+        while not self.watcher.stop_event.is_set():
+            if not self._sync_event.wait(1.0):
+                continue
+            if self.watcher.stop_event.is_set():
+                break
+            # 合并连续操作，避免一次批量封锁触发 N 次 PowerShell
+            time.sleep(0.4)
+            self._sync_event.clear()
+            with self._sync_cond:
+                self._sync_busy = True
+            try:
+                ok, msg = self._sync_firewall()
+                if not ok:
+                    self.log("[错误] 防火墙作用域更新失败：%s" % msg)
+            except Exception as exc:                            # pragma: no cover
+                self.log("[错误] 防火墙作用域更新异常：%s" % exc)
+            finally:
+                with self._sync_cond:
+                    self._sync_busy = False
+                    self._sync_cond.notify_all()
+
+    def flush_sync(self, timeout: float = 60.0):
+        """等待异步同步完成，供测试或退出前使用。"""
+        if not self.async_firewall:
+            return True, ""
+        self.request_sync()
+        deadline = time.time() + timeout
+        with self._sync_cond:
+            while self._sync_busy or self._sync_event.is_set():
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return False, "等待防火墙同步超时"
+                self._sync_cond.wait(min(0.1, remaining))
+        return True, ""
+
+    def _commit_firewall_change(self):
+        """名单改动后的同步策略：界面线程不等待，后台合并写入。"""
+        if self.async_firewall:
+            self.request_sync()
+            return True, ""
+        return self._sync_firewall()
+
     def block(self, addr: str, note: str = "", source: str = "手动", expires: datetime | None = None):
-        """加入封锁名单并写入防火墙规则，返回 (是否新增, 提示)。"""
+        """加入封锁名单并更新合并规则作用域，返回 (是否新增, 提示)。"""
         addr = normalize_addr(addr)
         if self.is_allowed(addr):
             return False, "该地址在允许名单中，已跳过"
@@ -770,10 +967,6 @@ class Manager:
             return False, "该地址已在封锁名单中"
         if not is_admin():
             return False, "需要管理员权限才能修改防火墙"
-        ok, msg = firewall_block(addr)
-        if not ok:
-            self.log("[错误] %s 防火墙规则创建失败：%s" % (addr, msg))
-            return False, "防火墙规则创建失败：%s" % msg
         entry = {
             "addr": addr,
             "note": note,
@@ -781,8 +974,12 @@ class Manager:
             "added": at.strftime("%Y-%m-%d %H:%M:%S"),
             "expires": expires.isoformat(timespec="seconds") if expires else None,
         }
-        self.store.set_rules(addr, rule_names(addr))
         self.store.add_entry("block", entry)
+        ok, msg = self._commit_firewall_change()
+        if not ok:
+            self.store.remove_entry("block", addr)
+            self.log("[错误] %s 防火墙规则更新失败：%s" % (addr, msg))
+            return False, "防火墙规则更新失败：%s" % msg
         if expires:
             tail = "到期时间 %s，时长 %s" % (
                 expires.strftime("%Y-%m-%d %H:%M:%S"),
@@ -795,18 +992,24 @@ class Manager:
         return True, ""
 
     def unblock(self, addr: str, silent: bool = False):
+        """从封锁名单移除并收缩合并规则作用域，返回 (成功, 提示)。"""
         addr = normalize_addr(addr)
         entry = self.store.find_entry("block", addr)
-        firewall_unblock(addr)
-        added = self.store.remove_entry("block", addr)
-        self.store.drop_rules(addr)
-        if added and not silent:
-            if entry and entry.get("added"):
+        if entry is None:
+            return True, ""
+        self.store.remove_entry("block", addr)
+        ok, msg = self._commit_firewall_change()
+        if not ok:
+            self.store.add_entries("block", [entry])
+            self.log("[错误] %s 防火墙规则更新失败：%s" % (addr, msg))
+            return False, "防火墙规则更新失败：%s" % msg
+        if not silent:
+            if entry.get("added"):
                 self.log("[解封] %s 已移出封锁名单（封锁时间 %s）" % (addr, entry.get("added")))
             else:
                 self.log("[解封] %s 已移出封锁名单" % addr)
         self.notify_change()
-        return True
+        return True, ""
 
     def auto_block(self, ip: str, reason: str, user: str = ""):
         minutes = self.auto_expiry_minutes()
@@ -858,20 +1061,26 @@ class Manager:
 
     # ---- 到期清理 ----
     def expire_due(self):
-        changed = False
+        due = []
         for item in self.store.cfg["block"]:
             exp = self.entry_expiry(item)
             if exp and exp <= datetime.now():
-                addr = item["addr"]
-                firewall_unblock(addr)
-                self.store.remove_entry("block", addr)
-                self.store.drop_rules(addr)
-                self.log("[解封] %s 封锁已到期（封锁时间 %s，到期时间 %s），自动解除" % (
-                    addr, item.get("added") or "未知", exp.strftime("%Y-%m-%d %H:%M:%S")))
-                changed = True
-        if changed:
-            self.notify_change()
-        return changed
+                due.append(item)
+        if not due:
+            return False
+        removed = self.store.remove_entries("block", [item["addr"] for item in due])
+        ok, msg = self._commit_firewall_change()
+        if not ok:
+            self.store.add_entries("block", removed)
+            self.log("[错误] 到期解封时防火墙规则更新失败：%s" % msg)
+            return False
+        for item in removed:
+            exp = self.entry_expiry(item)
+            self.log("[解封] %s 封锁已到期（封锁时间 %s，到期时间 %s），自动解除" % (
+                item["addr"], item.get("added") or "未知",
+                exp.strftime("%Y-%m-%d %H:%M:%S") if exp else "未知"))
+        self.notify_change()
+        return True
 
     def _sweep_loop(self):
         # 启动时先校准一次防火墙规则
@@ -884,9 +1093,17 @@ class Manager:
             time.sleep(30)
 
     def reconcile(self):
-        """把防火墙里已有的规则与封锁名单对齐：遗留规则认领回名单，名单里的地址补齐规则。"""
+        """把防火墙规则与封锁名单对齐，并把旧版按 IP 的规则合并进两条固定规则。"""
+        with self.lock:
+            self._reconcile()
+
+    def _reconcile(self):
         if not is_admin():
             return
+        with self._firewall_lock:
+            self._reconcile_locked()
+
+    def _reconcile_locked(self):
         detail = firewall_rules_detail()
         existing = set(detail)
         if not detail:
@@ -899,39 +1116,55 @@ class Manager:
                 self.notify_change()
         elif existing:
             self.log("[警告] 发现 %d 条 IPAutoBlock_ 遗留规则，但读不到远端地址，已原样保留" % len(existing))
-        for item in self.store.cfg["block"]:
-            addr = item["addr"]
-            need = set(rule_names(addr))
-            if not need.issubset(existing):
-                ok, msg = firewall_block(addr)
-                self.store.set_rules(addr, rule_names(addr))
-                if not ok:
-                    self.log("[警告] 恢复规则失败 %s：%s" % (addr, msg))
+        ok, msg = self._sync_firewall()
+        if not ok:
+            self.log("[错误] 合并防火墙规则失败：%s" % msg)
+            return
+        legacy = []
+        for name in sorted(existing):
+            if not is_legacy_rule_name(name):
+                continue
+            valid, invalid = split_remote_addresses(detail.get(name, ""))
+            if not valid:
+                self.log("[警告] 遗留规则 %s 的远端地址无法识别（%s），已保留未删除"
+                         % (name, "、".join(invalid) or "空"))
+                continue
+            legacy.append(name)
+        if legacy:
+            ok, msg = firewall_delete_rules(legacy)
+            if ok:
+                self.log("[信息] 已清理 %d 条旧版单 IP 规则，保留 2 条合并规则" % len(legacy))
+            else:
+                self.log("[警告] 旧版单 IP 规则清理失败：%s" % msg)
 
     def adopt_legacy_rules(self, detail: dict):
-        """防火墙里存在、但配置里没有的自家规则，认领为封锁记录，绝不直接删除。"""
-        adopted = []
+        """防火墙里存在、但配置里没有的旧版规则，批量认领为封锁记录。"""
+        if not is_admin():
+            return []
+        entries = []
         seen = set()
-        known = self.store.known_rule_names()
         for name in sorted(detail):
-            if name in known:
+            if not is_legacy_rule_name(name):
                 continue
-            raw = (detail.get(name) or "").split(",")[0].strip()
-            try:
-                addr = normalize_addr(raw)
-            except AddrError:
-                self.log("[警告] 遗留规则 %s 的远端地址无法识别（%s），已保留未删除" % (name, raw or "空"))
-                continue
-            if addr in seen:
-                continue
-            seen.add(addr)
-            if self.is_allowed(addr):
-                firewall_delete_by_name(name)
-                continue
-            created, _ = self.block(addr, note="从防火墙规则恢复", source="恢复", expires=None)
-            if created:
-                adopted.append(addr)
-        return adopted
+            valid, invalid = split_remote_addresses(detail.get(name, ""))
+            if invalid:
+                self.log("[警告] 遗留规则 %s 的远端地址无法识别（%s），已保留未删除"
+                         % (name, "、".join(invalid)))
+            for addr in valid:
+                if addr in seen:
+                    continue
+                seen.add(addr)
+                if self.is_allowed(addr) or self.is_blocked(addr):
+                    continue
+                entries.append({
+                    "addr": addr,
+                    "note": "从防火墙规则恢复",
+                    "source": "恢复",
+                    "added": now_str("%Y-%m-%d %H:%M:%S"),
+                    "expires": None,
+                })
+        added = self.store.add_entries("block", entries)
+        return [item["addr"] for item in added]
 
 
 # ---------------------------------------------------------------- 自启动

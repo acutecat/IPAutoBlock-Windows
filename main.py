@@ -19,6 +19,7 @@ from PyQt5.QtWidgets import (QAbstractItemView, QAction, QApplication, QCheckBox
 
 import core
 import qtui
+import version
 from qtui import (BLUE, CheckBox, PAGE, WHITE, Section, app_font, make_shield_pixmap)
 
 
@@ -31,7 +32,7 @@ class Bridge(QObject):
 class App(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("IP 自动封锁")
+        self.setWindowTitle("%s v%s" % (version.APP_NAME, version.APP_VERSION))
         self.resize(1040, 900)
         self.setMinimumSize(940, 680)
         screen = QApplication.primaryScreen().availableGeometry()
@@ -48,7 +49,8 @@ class App(QMainWindow):
         self.bridge.log.connect(self.append_log)
         self.bridge.changed.connect(self.on_manager_change)
         self.bridge.failures.connect(self.show_failures)
-        self.manager = core.Manager(self.store, log_cb=self.bridge.log.emit)
+        self.manager = core.Manager(self.store, log_cb=self.bridge.log.emit,
+                                    async_firewall=True)
         self.manager.set_change_callback(lambda: self.bridge.changed.emit())
         self.list_window = None
         self.fail_events = []
@@ -506,7 +508,7 @@ class App(QMainWindow):
             return
         icon = qtui.app_icon()
         tray = QSystemTrayIcon(icon, self)
-        tray.setToolTip("IP 自动封锁")
+        tray.setToolTip("%s v%s" % (version.APP_NAME, version.APP_VERSION))
         menu = QMenu()
         act_open = QAction("打开主界面", self)
         act_open.triggered.connect(self.show_main)
@@ -687,7 +689,7 @@ class App(QMainWindow):
             color = "#9aa3ae"
         self.dot.setStyleSheet("background-color:%s;border-radius:5px;" % color)
         if self.tray is not None:
-            tip = "IP 自动封锁 · 已封锁 %d 个地址" % len(cfg["block"])
+            tip = "%s v%s · 已封锁 %d 个地址" % (version.APP_NAME, version.APP_VERSION, len(cfg["block"]))
             if not core.is_admin():
                 tip += " · 权限不足"
             self.tray.setToolTip(tip)
@@ -832,7 +834,9 @@ class App(QMainWindow):
             if self.store.find_entry("allow", addr):
                 return False, "该地址已在允许名单中"
             if self.store.find_entry("block", addr):
-                self.manager.unblock(addr)
+                ok, msg = self.manager.unblock(addr)
+                if not ok:
+                    return False, msg
             self.store.add_entry("allow", {"addr": addr, "note": note,
                                            "added": core.now_str("%Y-%m-%d %H:%M")})
             self.append_log("[允许] %s 已加入允许名单" % addr)
@@ -848,7 +852,10 @@ class App(QMainWindow):
             self.store.remove_entry("allow", addr)
             self.append_log("[允许] %s 已从允许名单移除" % addr)
         else:
-            self.manager.unblock(addr)
+            ok, msg = self.manager.unblock(addr)
+            if not ok:
+                QMessageBox.warning(self, "解封失败", msg)
+                return False
         return True
 
     def export_list(self, kind, path):
