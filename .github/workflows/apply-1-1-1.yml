@@ -12,18 +12,75 @@ permissions:
 jobs:
   apply:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PATCH_B64: |
+        H4sICDvfDmsCA2lwYWItMS4xLjEucGF0Y2gAzVrrbxNXFv+ev+JqCqotP2In5OXdSLAlrZDaEJHu
+        9kMUjcae62SW8Yw7M8aNaKRQNS0UWFJtoDwCLCxt6baQtOrSQGn5YzZjO5/6L+w598774SQLK9WK
+        7Jn7OPfc33nfG1mp10mhsKBYRBqs6QYtNpdI1X0aKBQKfvtALpcL9B09SgpHSqV8eYTk8HdomBw9
+        OkDcj0DI0bNkWmpQMkkOm38gxxWD1ixF1+D99RNaVW9p8utkOS+Qw0RsmqKqWNSQ1IzZpDVzrjQP
+        f9n8fumdbFkuwWR65Ri9rJAfKHhvddiVVFskmUM4nigaYQ9mlpwNjSPkkNFSkYe3qFWYptabwEZb
+        UtVT2Fpg/LGZRfZYmDIM3TjG+ZxVVKpZ6tIbumYpWouSD8ksVWEThZPVv8IPKQAx0yLlyIpKHdjC
+        VePMEKCQygZOcdnQpKpKZfKuAcsWfOg4q/67MJDzqB/SYKoJOz2aOWzmAfMsQptJlVUq6gB7gCr9
+        QDFh+wuMcB8Q+ep9AUQR+pQZTC714hugDoAofZ8McdhyAdhm9142BJiz/p9UvXaaFGYMvQ6ckGPa
+        Ugiwwina0C16TJYNaprkkNI0Q+suE6qaNMZMf9XLhaT9CpUvyHkfRQyvH1HFcOerV0bfWvuIIBn2
+        oJUEgA8bzzRt7wPG44rZVKWlaLsQ2X6KeF/BOgEY0tGKIBQGOayypJ/KglcCb1qYbqlqbCfLQtgj
+        h9+9t3kWHMZGRvJjJDc2Ogw/GBoGyGsQa17uQ7qP73XXPrFvPBwgNVUCnt+RNGmBGhUuWpnWiSgq
+        mmKJYsakaj1PTAsMrEJm8SdPVH1BrFUnp3WNZit8eweZkyeSuaTVxLojygqp6roKFvmmBMIHih4c
+        SKjI6EAv+430carQ6TzoBsmoUqMqS6RhLlQIYzE2B2Q7SaxFcBkyurlTb0NLJssBHx3JjwLgY8P5
+        8lAoGLO5oqyboqRSwwK1mCRnl6O0JdMSa4uUrYCLR+fXFiVtgXKeWX8u1B8GBsYgMplwazYyx+sQ
+        U3cWmcDI0TPgy0Kjp7AlZXRN1+TQYPCBsoLGkjKh2jKXXJEmDuCkkmFqSxaAaEDnLK21DMVaeo+3
+        MNWKChRkAiOP6+ZbLcmQE4eIZpvSJqPob+Fd9pSxJGOBWpOBcQCk3swTWQLD1ibR+vMEY9qkMPVB
+        UzGWZjkxwVGZ8QlUmfHScH7c0xhupcRe27Q/e0gGiX1uo/PoPmvkA9BgTFja4vxGld6gdfAmiyhS
+        SRXBpQRhhgiSoC0Vf4C/b6qZLYNyxNu6cRogDGADhDTdCmFeVFDBlTM0E+QpKpkiZz2FFAgkRAZR
+        Gof0FlEqjzqeLIWs3uSaWTRpiL5HeI8hLqW2dJo6A1K13yUQElln47vOxjN7Y8u+vRKRV1wojuzY
+        BkePoKseHy/nR8dDO8SPBNEBlC8DqV0DvdTZ5WwRtC4jYIeQDQ8GLNl4CWyOPSCykNPgsxmRikvc
+        LErNJtXkDL5k/RhtUKtlaMTzEbBl0azpTcoGmgF02oq1mORRInq1N8FAREhQPweyXJLi9FVovnAi
+        v56LikxxDSXkcRDVWGtIX3NRgKNLp7mymG+Jkwp7G5yd6mzcVGcWRgnZPVb3LDIAv0Hfb1EISDgs
+        hrsgCLu37+xe/9m+dwe0vbf5U+f7j+y1S51HX/72/Fb37qPOF092v/jR/mS1e/Nj+8HNznf3+Jid
+        5zfttfP20yed82s72yvQbn9yw1798j8rHwHNVyDYPp5rL1MO6p4Hbmzr7UXM42KeL+BZQBsYwbg+
+        ebOCi7clxcqUi6Uk3ak5xUKyZu5/bfxUQdKnw82vES6M3os73Z8fdf5+eeeXjd+eX9o998JevczF
+        07nwdPfTK/bWud31c72vv7KvfE6mCbSTGb1NjdlFqqphmpbSAN+pQpDLlIpH0jWP81tTqRSSzT6N
+        MzlhQAOIcGMsJczUT+cxxcO80KfhKliUm4Ds9NMJxIL5ZEaY212/0dvcnCe713/onvvWvn8DMO2u
+        P7Tv3u3c+rFzbct+8H3vR7CSm4dNLOeBjch69IMabVpkiv1gQSGZ2FYhfT6vkaYhLTSkCrAJSnOG
+        Gilw7ZPH5x/Z29sej7B6hMe6ogFSSdDuU3b7SvhSBiPJIohDqS+Jjrx8y62rLQiyntPKM33UW1YF
+        enQJc9bRUtjWwO90H12wf12FXYP/4l7MfnwJPBTYws6vtzr/vtjbvNo5f213ZcX+9Jl9AczkBcD1
+        kj6LcHcdpOBkbwHHG8BdBketKhpWM8zG8CuTJTl3hwcKbtyLRSUAuUXMQvt4FIM2JKja2FGSx10h
+        yF2iJfnT/jhJSinK4WDENAJA4hLy9JULqfdkFeKM0NczMGVhLrahaOCRynl//WyAv5hMAsGgpjca
+        UJt6WQuvw5KCor122b58tbP+FBJ3e+1vGPwYp91H17pX0ei7Vy/t3r7fffai+/DizvZlvi1QMxhs
+        X9ni3jg1Iu4zb09ToL6q53Qk+0Pip7FVzOoc08KcrQKFiJFHxafsEVRBEKB+11tGzW/pXLgIiEA7
+        xRqImhVIWSyKOkI+ZDWcU8oFywaE87N/ABI8+HBoMXPgLooHrq8/ts/73guA7L1Yt2/dIZnO9U17
+        7SsceP9OnnSurHUfPMs6mLKMe2IMM+6JsZFIScGWdtgUKi7DYAZ6XTcakpVBrvHoZ1IwKWqXKWRR
+        OM5AfgbFTip8mstJpxJFgA8SFYhQGYGhivDgayAB33egig5MUdl4zYUhLW47nEEwFAglUR55jbBX
+        aDls+tGFSykx/LG8n7Ge5QXxxFCJyWViPCIXhBgZIYrJ4I2wHVXsg+7ndwK5qxMKNX0O5xjH8/9H
+        0CfKCHq5NDoRRx1ZllspePOIHYwIgLDsYhKDPbwtrGfneBE7j6fwhBW4UKvCcvO/b5E4G91bJPb5
+        rc7G3d7X/wQvhkXRPsTDUkIUS7k0NITnHuUyXvOVPMGwoGSg86lBFI+dATl7wqJUxqCXTRTdgWt3
+        PsJblg2hcqRuinVHmZOpJSl4OOkthRcTpsjbg6IJ3FNhAsIHxEXH2ysDcvAmFQM8v0l1npybVPeN
+        36S6b+wmFTU/B9/j8QOmqqHICxQFW4TdabTGz92cQxPY6UI2eQbXNzk8S9fEBj8yd/QxZXIdttXC
+        0BOabS7qbdHtCtgI63ToAmLsktg5mc/4yuwdpUf3RcFOohXyy1HLJ+d1seOnkDGzI4woHg4fWKV7
+        R+AwtipBIsLP6yuJqCMXmWzsBB+0Smwrmqy3k8+PEVye++LJ8Nx8WLOgtDKhKOPK5b84+hVo4CoW
+        aEAtG8qPkBx+8euYYzMz4vSxd6YwRToxQ3qf/gvzRpbuCH6v+Oaf3347YYj905f26k/CQAEH/mXq
+        1OyJk9M4rFwsF0uQ2iU0lx2yp6ZmTmLbomU1zcrgIOxtsVUFTWsMSrWWRWuSNXhi5ljL0tltVuE9
+        hpcphLGwdF01B+stjV18SapoQdrJkUnrcnBK7eaopXYzrzhaZk5xtByIVVyg7EqHyop/rhAJC84w
+        s1XFuKDRdjQZEIZKw0WoEsrDxZESvvODLF4CwvtwyaHJ7mkygnMb9vn1ne2L9pVNnm/alz+zt67A
+        TEeUeZcDx8IcLly9DpSsYeIONS5sVhTwrNfLdzHRxtNTZg8mO5wMbwCDaWDEXKE8n482sMoiQIUl
+        sHNutsFzLh85FhKh/Jf7IxfeiHN89HjL/uWqvfYtf+XIwkx2TcXXwR2wJ+98m8pCNuslxkz+46NM
+        /uNjcflz9kzpjBfkawaV+H1bBHUJlFvk1UyQ9TJupXduHazMEXp4K0ED7Fy60Hv8a/eXx931u53z
+        azDTWW2/cmY8/E8Il1228Ljfp8IO/b1XDqJbywSjMBsjU9WS8F7BrcWKdUNv+IWOT2jOIzLvyGCC
+        yyCWpZODK2RsVDlRbVPW2FuDI1JoaclCN9n/ZzgB6EBmypM7qOD9U7T1J93n3+xhnbBN52rmlWyV
+        x5cSu04cKg8F5KKbTgqesRpNrvJeSb8PcEovBU5nYwWR2V7p3L4XB2pn+1n3m2cJQEW3PYmR+ACu
+        yzugdI7RwaTcfBg0Xldl/sxBGzrCQBsKKvNyto9jiWyeG4cIVQtmw32RqXHjjl5/OTwBIf4+4HlO
+        Vj4Adt1bj3v3v+1sr0K4Abz2dhZgm6BjRSgdiiMjeERhuv/QMPBf5Og7DnUoAAA=
     steps:
       - uses: actions/checkout@v4
         with:
           ref: dev
 
-      - name: Download 1.1.1 sources
+      - name: Apply patch
         run: |
           set -euo pipefail
-          curl -fsSL "https://aka.doubaocdn.com/s/Rv3TLn8AxQ" -o core.py
-          curl -fsSL "https://aka.doubaocdn.com/s/3mBjLqaz6F" -o main.py
-          curl -fsSL "https://aka.doubaocdn.com/s/VVT6oEaV8C" -o version.py
-          curl -fsSL "https://aka.doubaocdn.com/s/8oULCkGGM0" -o tools/functional_test.py
+          echo "$PATCH_B64" | base64 -d | gunzip > /tmp/ipab-1.1.1.patch
+          git apply /tmp/ipab-1.1.1.patch
 
       - name: Commit and push
         run: |
