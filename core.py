@@ -464,14 +464,14 @@ def firewall_rules_detail():
     name = ""
     for raw in out.splitlines():
         line = raw.strip().replace("：", ":")
-        low = line.lower()
-        if low.startswith("rule name:") or low.startswith("规则名称:"):
+        # netsh 的中英文标签空格不一致（Remote IP / 远程IP / 远程 IP），统一去掉空白再匹配
+        compact = re.sub(r"\s+", "", line).lower()
+        if compact.startswith("rulename:") or compact.startswith("规则名称:"):
             name = line.split(":", 1)[1].strip()
             if name:
                 detail.setdefault(name, "")
             continue
-        if name and (low.startswith("remoteip:") or low.startswith("remote ip:")
-                     or low.startswith("远程 ip:")):
+        if name and (compact.startswith("remoteip:") or compact.startswith("远程ip:")):
             value = line.split(":", 1)[1].strip()
             if value:
                 old = detail.get(name, "")
