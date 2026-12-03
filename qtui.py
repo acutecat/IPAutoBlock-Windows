@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 
-from PyQt5.QtCore import QLineF, QPoint, QPointF, QRect, QRectF, QSize, Qt, pyqtSignal
+from PyQt5.QtCore import QLineF, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import (QColor, QFont, QFontMetrics, QIcon, QIntValidator,
                          QPainter, QPainterPath, QPen, QPixmap)
 from PyQt5.QtWidgets import (QAbstractItemView, QAction, QApplication, QCheckBox, QComboBox,
@@ -445,9 +445,23 @@ class AddDialog(QDialog):
         minutes = None
         if self.duration_edit is not None and not self.permanent_chk.isChecked():
             raw = self.duration_edit.text().strip()
-            value = int(raw) if raw else 0
-            if value > 0:
-                minutes = value * 1440
+            try:
+                value = int(raw)
+                if not 1 <= value <= 3650:
+                    raise ValueError
+            except (TypeError, ValueError):
+                QMessageBox.warning(self, "时长无效", "非永久封锁必须填写 1-3650 天。")
+                return
+            minutes = value * 1440
+        if self.kind == "block":
+            bounds = core._addr_bounds(addr)
+            if bounds and bounds[2] > bounds[1]:
+                answer = QMessageBox.question(
+                    self, "确认网段 / 范围封锁",
+                    "%s 覆盖多个地址，可能导致整段网络或管理连接中断。\n确定继续封锁吗？" % addr,
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if answer != QMessageBox.Yes:
+                    return
         ok, msg = self.on_submit(self.kind, addr, self.note_edit.text().strip(), minutes)
         if not ok:
             QMessageBox.warning(self, "操作未完成", msg or "添加失败")
@@ -545,7 +559,11 @@ class ListWindow(QDialog):
         layout.addWidget(table_container, 1)
 
         layout.addWidget(self._build_footer())
-        self.search.textChanged.connect(lambda _t: self.refresh())
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(200)
+        self._search_timer.timeout.connect(self.refresh)
+        self.search.textChanged.connect(lambda _t: self._search_timer.start())
         self.refresh()
         self.center_on(parent)
 
@@ -655,26 +673,34 @@ class ListWindow(QDialog):
         rows = self.app.list_rows(self.kind)
         if keyword:
             rows = [r for r in rows if keyword in " ".join(str(v).lower() for v in r.values())]
+        previous_addr = self._selected_addr()
+        scroll_pos = table.verticalScrollBar().value()
 
-        table.setColumnCount(len(columns))
-        table.setHorizontalHeaderLabels([c[1] for c in columns])
-        header = table.horizontalHeader()
-        for index, (_key, _title, width, mode) in enumerate(columns):
-            header.setSectionResizeMode(index, mode)
-            if mode == QHeaderView.Fixed:
-                table.setColumnWidth(index, width)
-        table.setRowCount(0)
-        for row in rows:
-            r = table.rowCount()
-            table.insertRow(r)
-            for index, (key, _title, _w, _m) in enumerate(columns):
-                text = str(row.get(key, ""))
-                item = QTableWidgetItem(text)
-                item.setData(Qt.UserRole, row["addr"])
-                if key == "note" and text:
-                    item.setToolTip(text)
-                table.setItem(r, index, item)
-        table.clearSelection()
+        table.setUpdatesEnabled(False)
+        table.blockSignals(True)
+        try:
+            table.setColumnCount(len(columns))
+            table.setHorizontalHeaderLabels([c[1] for c in columns])
+            header = table.horizontalHeader()
+            for index, (_key, _title, width, mode) in enumerate(columns):
+                header.setSectionResizeMode(index, mode)
+                if mode == QHeaderView.Fixed:
+                    table.setColumnWidth(index, width)
+            table.setRowCount(len(rows))
+            for r, row in enumerate(rows):
+                for index, (key, _title, _w, _m) in enumerate(columns):
+                    text = str(row.get(key, ""))
+                    item = QTableWidgetItem(text)
+                    item.setData(Qt.UserRole, row["addr"])
+                    if key == "note" and text:
+                        item.setToolTip(text)
+                    table.setItem(r, index, item)
+                if previous_addr and row["addr"] == previous_addr:
+                    table.setCurrentCell(r, 0)
+            table.verticalScrollBar().setValue(scroll_pos)
+        finally:
+            table.blockSignals(False)
+            table.setUpdatesEnabled(True)
 
         self.count_label.setText("共 %d 条" % len(rows) if rows else "无数据")
         self._update_buttons()
