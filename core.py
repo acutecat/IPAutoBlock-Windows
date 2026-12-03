@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import hashlib
+import html
 import ipaddress
 import json
 import os
@@ -137,6 +139,39 @@ class AddrError(ValueError):
     pass
 
 
+_LOG_FILE_LOCK = threading.Lock()
+
+
+def append_file_log(path: Path, line: str, max_bytes: int = 5 * 1024 * 1024,
+                    backups: int = 5):
+    """追加日志并按大小轮转，避免长时间运行占满磁盘。"""
+    with _LOG_FILE_LOCK:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = (line.rstrip("\n") + "\n").encode("utf-8")
+        if path.exists() and path.stat().st_size + len(payload) > max_bytes:
+            oldest = path.with_name(path.name + ".%d" % backups)
+            try:
+                oldest.unlink()
+            except OSError:
+                pass
+            for index in range(backups - 1, 0, -1):
+                source = path.with_name(path.name + ".%d" % index)
+                target = path.with_name(path.name + ".%d" % (index + 1))
+                if source.exists():
+                    try:
+                        os.replace(source, target)
+                    except OSError:
+                        pass
+            try:
+                os.replace(path, path.with_name(path.name + ".1"))
+            except OSError:
+                pass
+        with open(path, "ab") as fh:
+            fh.write(payload)
+            fh.flush()
+
+
 def normalize_addr(text: str) -> str:
     """校验并规范化单个 IP / 网段 / IP 范围。"""
     s = (text or "").strip().replace(" ", "")
@@ -167,21 +202,40 @@ def normalize_addr(text: str) -> str:
         raise AddrError("IP 地址格式不正确")
 
 
+def _addr_bounds(addr: str) -> tuple[int, int, int] | None:
+    """把单个 IP、网段或范围统一为 (版本, 起始整数, 结束整数)。"""
+    try:
+        addr = normalize_addr(addr)
+        if not addr:
+            return None
+        if "-" in addr:
+            first, last = (ipaddress.ip_address(x) for x in addr.split("-", 1))
+            if first.version != last.version:
+                return None
+            return first.version, min(int(first), int(last)), max(int(first), int(last))
+        if "/" in addr:
+            network = ipaddress.ip_network(addr, strict=False)
+            return network.version, int(network[0]), int(network[-1])
+        address = ipaddress.ip_address(addr)
+        return address.version, int(address), int(address)
+    except Exception:
+        return None
+
+
 def addr_contains(entry: str, ip: str) -> bool:
-    """判断单条名单记录是否覆盖某个 IP。"""
-    try:
-        target = ipaddress.ip_address(ip)
-    except ValueError:
+    """判断单个 IP 是否被某个 IP/网段/范围条目覆盖。"""
+    outer, inner = _addr_bounds(entry), _addr_bounds(ip)
+    if not outer or not inner or outer[0] != inner[0] or inner[1] != inner[2]:
         return False
-    try:
-        if "-" in entry and "/" not in entry:
-            a, b = entry.split("-")
-            return int(ipaddress.ip_address(a)) <= int(target) <= int(ipaddress.ip_address(b))
-        if "/" in entry:
-            return target in ipaddress.ip_network(entry, strict=False)
-        return ipaddress.ip_address(entry) == target
-    except ValueError:
+    return outer[1] <= inner[1] <= outer[2]
+
+
+def addr_overlap(first: str, second: str) -> bool:
+    """判断两个 IP/网段/范围是否有交集，IPv4 与 IPv6 不会互相误配。"""
+    left, right = _addr_bounds(first), _addr_bounds(second)
+    if not left or not right or left[0] != right[0]:
         return False
+    return left[1] <= right[2] and right[1] <= left[2]
 
 
 # ---------------------------------------------------------------- 配置存储
@@ -191,6 +245,85 @@ def _merge(base, patch):
             _merge(base[k], v)
         else:
             base[k] = v
+    return base
+
+
+def _bool_value(value, default=False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("1", "true", "yes", "on", "是", "启用"):
+            return True
+        if lowered in ("0", "false", "no", "off", "否", "禁用"):
+            return False
+    return default
+
+
+def _int_value(value, default, minimum, maximum) -> int:
+    try:
+        return max(minimum, min(maximum, int(str(value).strip())))
+    except (TypeError, ValueError):
+        return default
+
+
+def _sanitize_entries(value, kind) -> list[dict]:
+    result, seen = [], set()
+    if not isinstance(value, list):
+        return result
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        try:
+            addr = normalize_addr(str(item.get("addr", "")))
+        except (AddrError, TypeError, ValueError):
+            continue
+        if not addr or addr in seen:
+            continue
+        seen.add(addr)
+        entry = {"addr": addr, "note": str(item.get("note", "") or "")}
+        added = item.get("added")
+        entry["added"] = added if isinstance(added, str) and added else now_str()
+        if kind == "block":
+            expires = item.get("expires")
+            if isinstance(expires, str) and expires.strip():
+                try:
+                    datetime.fromisoformat(expires.replace("Z", "+00:00"))
+                except ValueError:
+                    expires = None
+            else:
+                expires = None
+            entry["expires"] = expires
+            entry["source"] = str(item.get("source", "手动") or "手动")
+        result.append(entry)
+    return result
+
+
+def _sanitize_config(raw) -> dict:
+    """只接受预期字段和类型，单个坏条目不会拖垮整个程序。"""
+    base = copy.deepcopy(DEFAULT_CONFIG)
+    if not isinstance(raw, dict):
+        return base
+    auto = raw.get("auto") if isinstance(raw.get("auto"), dict) else {}
+    dos = raw.get("dos") if isinstance(raw.get("dos"), dict) else {}
+    base["auto"] = {
+        "enabled": _bool_value(auto.get("enabled"), True),
+        "attempts": _int_value(auto.get("attempts"), 10, 1, 100000),
+        "minutes": _int_value(auto.get("minutes"), 5, 1, 10080),
+        "expiry": _bool_value(auto.get("expiry"), True),
+        "days": _int_value(auto.get("days"), 1, 1, 3650),
+    }
+    base["dos"] = {
+        "enabled": _bool_value(dos.get("enabled"), False),
+        "interface": str(dos.get("interface", "") or ""),
+        "threshold": _int_value(dos.get("threshold"), 100, 10, 1000000),
+        "block_minutes": _int_value(dos.get("block_minutes"), 30, 1, 525600),
+    }
+    base["allow"] = _sanitize_entries(raw.get("allow"), "allow")
+    base["block"] = _sanitize_entries(raw.get("block"), "block")
+    base["autostart"] = _bool_value(raw.get("autostart"), False)
     return base
 
 
@@ -229,31 +362,21 @@ class Store:
         for candidate in (self.path, self.backup_path):
             try:
                 raw = json.loads(candidate.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    base = copy.deepcopy(DEFAULT_CONFIG)
-                    _merge(base, raw)
-                    for key in ("allow", "block"):
-                        if not isinstance(base.get(key), list):
-                            base[key] = []
-                    # 1.1 起不再保存每 IP 规则名，升级时丢弃旧字段
-                    base.pop("rules", None)
-                    # 统一按天保存；旧配置只有 expiry_minutes 时换算成天数
-                    raw_auto = raw.get("auto") if isinstance(raw.get("auto"), dict) else {}
-                    if "days" not in raw_auto:
-                        if "expiry_minutes" in raw_auto:
-                            try:
-                                mins = max(1, int(raw_auto.get("expiry_minutes") or 1))
-                            except (TypeError, ValueError):
-                                mins = 1440
-                            base["auto"]["days"] = max(1, (mins + 1439) // 1440)
-                        else:
-                            base["auto"]["days"] = 1
-                    base["auto"].pop("expiry_minutes", None)
-                    if candidate != self.path:
-                        self.load_note = "主配置无法读取，已从 config.json.bak 恢复"
-                    return base
+                if not isinstance(raw, dict):
+                    continue
+                # 兼容只有 expiry_minutes 的旧配置。
+                raw = copy.deepcopy(raw)
+                raw_auto = raw.get("auto") if isinstance(raw.get("auto"), dict) else {}
+                if "days" not in raw_auto and "expiry_minutes" in raw_auto:
+                    mins = _int_value(raw_auto.get("expiry_minutes"), 1440, 1, 5256000)
+                    raw_auto["days"] = max(1, (mins + 1439) // 1440)
+                    raw["auto"] = raw_auto
+                if candidate != self.path:
+                    self.load_note = "主配置无法读取，已从 config.json.bak 恢复"
+                return _sanitize_config(raw)
             except Exception:
                 continue
+        self.load_note = "配置无法读取，已使用默认设置"
         return copy.deepcopy(DEFAULT_CONFIG)
 
     @property
@@ -261,11 +384,26 @@ class Store:
         with self.lock:
             return copy.deepcopy(self.data)
 
+    def section(self, name: str):
+        with self.lock:
+            return copy.deepcopy(self.data.get(name, {}))
+
+    def entries(self, kind: str):
+        with self.lock:
+            return copy.deepcopy(self.data.get(kind, []))
+
+    def scopes(self, kind: str):
+        with self.lock:
+            return tuple(x.get("addr", "") for x in self.data.get(kind, []))
+
     def save(self):
         with self.lock:
             text = json.dumps(self.data, ensure_ascii=False, indent=2)
             tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(text, encoding="utf-8")
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
             try:
                 json.loads(self.path.read_text(encoding="utf-8"))
                 shutil.copyfile(self.path, self.backup_path)
@@ -316,9 +454,12 @@ class Store:
         """批量追加名单记录，只写一次配置文件。返回实际新增的记录。"""
         with self.lock:
             added = []
+            seen = {x.get("addr") for x in self.data[kind]}
             for entry in entries:
-                if any(x.get("addr") == entry.get("addr") for x in self.data[kind]):
+                addr = entry.get("addr")
+                if not addr or addr in seen:
                     continue
+                seen.add(addr)
                 self.data[kind].append(entry)
                 added.append(copy.deepcopy(entry))
             if added:
@@ -373,7 +514,11 @@ def firewall_remove_block_rules():
     """删除两条合并规则；用于封锁名单为空时清空作用域。"""
     names = ", ".join(_ps_literal(n) for n in BLOCK_RULE_NAMES)
     script = _firewall_script([
-        "Remove-NetFirewallRule -Name @(%s) -ErrorAction SilentlyContinue" % names,
+        "$names = @(%s)" % names,
+        "$existing = @(Get-NetFirewallRule -Name $names -ErrorAction SilentlyContinue)",
+        "if ($existing.Count -gt 0) { $existing | Remove-NetFirewallRule -ErrorAction Stop }",
+        "$left = @(Get-NetFirewallRule -Name $names -ErrorAction SilentlyContinue)",
+        "if ($left.Count -ne 0) { throw '防火墙规则删除后仍然存在' }",
     ])
     return _run_ps_script(script, timeout=60)
 
@@ -419,6 +564,8 @@ def firewall_set_scope(addrs):
         "    }",
         "  }",
         "}",
+        "$check = @(Get-NetFirewallRule -Name $names -ErrorAction Stop)",
+        "if ($check.Count -ne 2) { throw '防火墙规则写入后校验失败' }",
     ]
     return _run_ps_script(_firewall_script(lines), timeout=240)
 
@@ -545,7 +692,7 @@ def parse_security_events(xml_text: str):
         m_rid = _RID_RE.search(blob)
         if not (m_time and m_id and m_rid):
             continue
-        data = dict(_DATA_RE.findall(blob))
+        data = {key: html.unescape(value) for key, value in _DATA_RE.findall(blob)}
         try:
             when = parse_system_time(m_time.group(1))
         except Exception:
@@ -565,10 +712,12 @@ def parse_security_events(xml_text: str):
     return events
 
 
-def failures_xpath(minutes: int = 0) -> str:
-    """构造登录失败事件的 XPath；minutes > 0 时只取最近 N 分钟。"""
+def failures_xpath(minutes: int = 0, after_record_id=None) -> str:
+    """构造登录失败事件 XPath，支持按 EventRecordID 增量续读。"""
     cond = "EventID=4625 or EventID=4771"
-    if minutes and minutes > 0:
+    if after_record_id is not None:
+        cond = "(%s) and EventRecordID > %d" % (cond, int(after_record_id))
+    elif minutes and minutes > 0:
         cond = "(%s) and TimeCreated[timediff(@SystemTime) <= %d]" % (cond, int(minutes) * 60000)
     return "*[System[%s]]" % cond
 
@@ -624,34 +773,54 @@ class SecurityWatcher(threading.Thread):
         self.wake = threading.Event()
         self.last_record_id = None
         self._last_warn = 0.0
+        self._last_baseline_check = 0.0
 
     def run(self):
         while not self.stop_event.is_set():
-            cfg = self.mgr.store.cfg["auto"]
-            if cfg.get("enabled"):
-                self.poll()
-                wait = 6
-            else:
-                wait = 20
+            try:
+                cfg = self.mgr.store.section("auto")
+                if cfg.get("enabled"):
+                    self.poll()
+                    wait = 6
+                else:
+                    wait = 20
+            except Exception as exc:
+                self.mgr.last_error = str(exc)
+                now = time.time()
+                if now - self._last_warn > 300:
+                    self._last_warn = now
+                    self.mgr.log("[错误] 安全日志监视异常，将继续重试：%s" % exc)
+                wait = 10
             self.wake.wait(wait)
             self.wake.clear()
 
     def poll(self):
-        cfg = self.mgr.store.cfg["auto"]
-        minutes = max(10, int(cfg.get("minutes") or 5) * 2)
+        cfg = self.mgr.store.section("auto")
+        minutes = max(10, _int_value(cfg.get("minutes"), 5, 1, 10080) * 2)
+        now = time.time()
+        incremental = self.last_record_id is not None and now - self._last_baseline_check < 60
+        if incremental:
+            # 正序按记录号分批续读；即使一次超过 5000 条，下一轮也能从断点继续。
+            xpath = failures_xpath(after_record_id=self.last_record_id)
+            direction, limit = "/rd:false", 5000
+        else:
+            self._last_baseline_check = now
+            xpath = failures_xpath(minutes)
+            direction, limit = "/rd:true", 2000
         rc, out = run_hidden([
             system_exe("wevtutil"), "qe", "Security",
-            "/q:" + failures_xpath(minutes),
-            "/rd:true", "/f:xml", "/c:2000",
+            "/q:" + xpath,
+            direction, "/f:xml", "/c:%d" % limit,
         ], timeout=45)
         self.mgr.last_check = datetime.now()
         if rc != 0:
-            now = time.time()
+            self.mgr.last_error = out.splitlines()[0] if out else "wevtutil 返回错误码 %s" % rc
             if now - self._last_warn > 300:
                 self._last_warn = now
-                self.mgr.log("[警告] 读取安全日志失败（需以管理员身份运行）：%s"
-                             % (out.splitlines()[0] if out else rc))
+                self.mgr.log("[警告] 读取安全日志失败（需以管理员身份运行）：%s" % self.mgr.last_error)
             return
+        self.mgr.last_success = datetime.now()
+        self.mgr.last_error = ""
         events = parse_security_events(out)
         if not events:
             if self.last_record_id is None:
@@ -660,12 +829,13 @@ class SecurityWatcher(threading.Thread):
             return
         if self.last_record_id is None:
             self.last_record_id = events[-1]["record_id"]
+            if len(events) >= 2000:
+                self.mgr.log("[警告] 启动回溯达到 2000 条上限，更早的历史事件未纳入本次统计")
             self.backfill(events, minutes)
             return
         if events[-1]["record_id"] < self.last_record_id:
-            # 日志被清空或轮转，重新建立基线
             self.last_record_id = events[-1]["record_id"]
-            self.mgr.log("[信息] 安全日志已轮转，重新建立监视基线")
+            self.mgr.log("[信息] 安全日志已清空或轮转，重新建立监视基线")
             return
         fresh = [e for e in events if e["record_id"] > self.last_record_id]
         if not fresh:
@@ -736,10 +906,20 @@ class DosGuard(threading.Thread):
 
     def run(self):
         while not self.stop_event.is_set():
-            cfg = self.mgr.store.cfg["dos"]
-            if cfg.get("enabled"):
-                self.poll(cfg)
-            time.sleep(3 if cfg.get("enabled") else 15)
+            try:
+                cfg = self.mgr.store.section("dos")
+                if cfg.get("enabled"):
+                    self.poll(cfg)
+                    self.mgr.dos_error = ""
+                wait = 3 if cfg.get("enabled") else 15
+            except Exception as exc:
+                self.mgr.dos_error = str(exc)
+                now = time.time()
+                if now - getattr(self, "_last_warn", 0) > 300:
+                    self._last_warn = now
+                    self.mgr.log("[错误] DoS 监视异常，将继续重试：%s" % exc)
+                wait = 10
+            self.stop_event.wait(wait)
 
     def poll(self, cfg):
         rows = netstat_connections()
@@ -768,10 +948,15 @@ class Manager:
         self.log_cb = log_cb or (lambda msg: None)
         self.lock = threading.RLock()
         self.fails = defaultdict(deque)
+        self._state_lock = threading.RLock()
         self.local_ips = set()
         self._local_loaded = 0.0
+        self._local_lock = threading.Lock()
         self._dos_alerted = {}
         self.last_check = None
+        self.last_success = None
+        self.last_error = ""
+        self.dos_error = ""
         self._change_cb = None
         self.async_firewall = bool(async_firewall)
         self._firewall_lock = threading.RLock()
@@ -779,6 +964,15 @@ class Manager:
         self._sync_cond = threading.Condition()
         self._sync_busy = False
         self._sync_thread = None
+        self._sync_generation = 0
+        self._sync_completed = 0
+        self._sync_last_error = ""
+        self._sync_last_success = None
+        self._sync_attempt_generation = -1
+        self._sync_attempts = 0
+        self._retry_timer = None
+        self._applied_scope_hash = ""
+        self._last_reconcile = 0.0
         self.watcher = SecurityWatcher(self)
         self.dos = DosGuard(self)
         self._sweeper = threading.Thread(target=self._sweep_loop, daemon=True, name="ExpirySweeper")
@@ -802,7 +996,9 @@ class Manager:
 
     # ---- 启动 / 停止 ----
     def start(self):
-        self.refresh_local_ips()
+        # 网卡枚举可能启动 PowerShell，不能阻塞 Qt 主线程。
+        threading.Thread(target=self.refresh_local_ips, daemon=True,
+                         name="LocalAddressRefresh").start()
         if self.async_firewall:
             self._ensure_sync_worker()
         if not self.watcher.is_alive():
@@ -812,31 +1008,43 @@ class Manager:
         if not self._sweeper.is_alive():
             self._sweeper.start()
 
-    def stop(self):
+    def stop(self, flush_timeout: float = 10.0):
+        if self.async_firewall and self._sync_generation > self._sync_completed:
+            ok, msg = self.flush_sync(timeout=flush_timeout)
+            if not ok:
+                self.log("[警告] 退出前防火墙同步未完全结束：%s" % msg)
         self.watcher.stop_event.set()
         self.dos.stop_event.set()
         self.watcher.wake.set()
-        self._sync_event.set()
+        with self._sync_cond:
+            if self._retry_timer:
+                self._retry_timer.cancel()
+            self._sync_event.set()
+            self._sync_cond.notify_all()
 
     # ---- 本机地址 ----
     def refresh_local_ips(self):
-        if time.time() - self._local_loaded < 600 and self.local_ips:
+        if time.time() - self._local_loaded < 600:
             return
-        rc, out = run_hidden([
-            system_exe("powershell"), "-NoProfile", "-NonInteractive", "-Command",
-            "Get-NetIPAddress -AddressFamily IPv4,IPv6 -ErrorAction SilentlyContinue | "
-            "ForEach-Object { $_.IPAddress }",
-        ], timeout=45)
-        ips = set()
-        for line in out.splitlines():
-            line = line.strip()
-            try:
-                ips.add(str(ipaddress.ip_address(line)))
-            except ValueError:
-                continue
-        if ips:
-            self.local_ips = ips
-        self._local_loaded = time.time()
+        with self._local_lock:
+            if time.time() - self._local_loaded < 600:
+                return
+            rc, out = run_hidden([
+                system_exe("powershell"), "-NoProfile", "-NonInteractive", "-Command",
+                "Get-NetIPAddress -AddressFamily IPv4,IPv6 -ErrorAction SilentlyContinue | "
+                "ForEach-Object { $_.IPAddress }",
+            ], timeout=45)
+            ips = set()
+            if rc == 0:
+                for line in out.splitlines():
+                    try:
+                        ips.add(str(ipaddress.ip_address(line.strip())))
+                    except ValueError:
+                        continue
+            if ips:
+                self.local_ips = ips
+            # 失败也做短时间退避，避免每个登录失败事件都启动一次 PowerShell。
+            self._local_loaded = time.time()
 
     def iface_ip(self, label: str) -> str:
         if not label or label.startswith("全部"):
@@ -845,44 +1053,45 @@ class Manager:
         return m.group(1) if m else ""
 
     # ---- 名单 ----
-    def is_allowed(self, ip: str) -> bool:
-        for item in self.store.cfg["allow"]:
-            if addr_contains(item.get("addr", ""), ip):
-                return True
-        return False
+    def is_allowed(self, addr: str) -> bool:
+        return any(addr_overlap(scope, addr) for scope in self.store.scopes("allow"))
 
     def is_blocked(self, addr: str) -> bool:
-        return self.store.find_entry("block", addr) is not None
+        return any(addr_overlap(scope, addr) for scope in self.store.scopes("block"))
 
     def entry_expiry(self, item):
         raw = item.get("expires")
         if not raw:
             return None
         try:
-            return datetime.fromisoformat(raw)
+            value = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            if value.tzinfo is not None:
+                value = value.astimezone().replace(tzinfo=None)
+            return value
         except Exception:
             return None
 
     def auto_expiry_minutes(self) -> int:
-        """自动解封设置换算成分钟；未启用或未设置时返回 0（永久）。"""
-        cfg = self.store.cfg["auto"]
+        """自动解封设置换算成分钟；未启用时返回 0（永久）。"""
+        cfg = self.store.section("auto")
         if not cfg.get("expiry", True):
             return 0
-        try:
-            return max(0, int(cfg.get("days") or 0)) * 1440
-        except (TypeError, ValueError):
-            return 0
+        return _int_value(cfg.get("days"), 1, 1, 3650) * 1440
 
     # ---- 封锁 ----
-    def _sync_firewall(self):
+    def _sync_firewall(self, force: bool = False):
         """把配置中的全部封锁地址写入两条固定规则的作用域。"""
-        addrs = []
-        for item in self.store.cfg["block"]:
-            addr = (item or {}).get("addr")
-            if addr and addr not in addrs:
-                addrs.append(addr)
+        entries = self.store.entries("block")
+        addrs = list(dict.fromkeys(
+            (item or {}).get("addr") for item in entries if (item or {}).get("addr")))
+        digest = hashlib.sha256("\n".join(addrs).encode("utf-8")).hexdigest()
         with self._firewall_lock:
-            return firewall_set_scope(addrs)
+            if not force and digest == self._applied_scope_hash:
+                return True, ""
+            ok, msg = firewall_set_scope(addrs)
+            if ok:
+                self._applied_scope_hash = digest
+            return ok, msg
 
     def _ensure_sync_worker(self):
         if not self.async_firewall:
@@ -895,47 +1104,95 @@ class Manager:
             self._sync_thread.start()
 
     def request_sync(self):
-        """非阻塞地请求同步；短时间内的多次请求会合并成一次写入。"""
+        """非阻塞地请求同步；每次配置变更都有明确的代数，避免等待竞态。"""
         if not self.async_firewall:
             return
         self._ensure_sync_worker()
-        self._sync_event.set()
+        with self._sync_cond:
+            self._sync_generation += 1
+            self._sync_event.set()
+            self._sync_cond.notify_all()
+
+    def _wake_for_retry(self):
+        with self._sync_cond:
+            self._retry_timer = None
+            if not self.watcher.stop_event.is_set():
+                self._sync_event.set()
+                self._sync_cond.notify_all()
 
     def _sync_loop(self):
         while not self.watcher.stop_event.is_set():
             if not self._sync_event.wait(1.0):
                 continue
-            if self.watcher.stop_event.is_set():
+            if self.watcher.stop_event.is_set() or self.watcher.stop_event.wait(0.25):
                 break
-            # 合并连续操作，避免一次批量封锁触发 N 次 PowerShell
-            time.sleep(0.4)
-            self._sync_event.clear()
             with self._sync_cond:
+                generation = self._sync_generation
+                if generation == self._sync_completed:
+                    self._sync_event.clear()
+                    continue
+                if self._sync_attempt_generation != generation:
+                    self._sync_attempt_generation = generation
+                    self._sync_attempts = 0
+                self._sync_attempts += 1
+                attempts = self._sync_attempts
                 self._sync_busy = True
+                self._sync_event.clear()
             try:
                 ok, msg = self._sync_firewall()
-                if not ok:
-                    self.log("[错误] 防火墙作用域更新失败：%s" % msg)
             except Exception as exc:                            # pragma: no cover
-                self.log("[错误] 防火墙作用域更新异常：%s" % exc)
-            finally:
-                with self._sync_cond:
-                    self._sync_busy = False
-                    self._sync_cond.notify_all()
+                ok, msg = False, str(exc)
+            with self._sync_cond:
+                if ok:
+                    self._sync_completed = generation
+                    self._sync_last_error = ""
+                    self._sync_last_success = datetime.now()
+                    self._sync_attempts = 0
+                else:
+                    self._sync_last_error = msg or "未知错误"
+                self._sync_busy = False
+                self._sync_cond.notify_all()
+                should_retry = (not ok and attempts < 3 and
+                                generation == self._sync_generation and
+                                not self.watcher.stop_event.is_set())
+                if should_retry:
+                    timer = threading.Timer(2 ** attempts, self._wake_for_retry)
+                    timer.daemon = True
+                    self._retry_timer = timer
+                    timer.start()
+            if ok:
+                self.log("[信息] 防火墙规则已同步生效")
+            else:
+                self.log("[错误] 防火墙作用域更新失败%s：%s" % (
+                    "，将自动重试" if should_retry else "，请检查权限或稍后重新校准", msg))
+            self.notify_change()
+
+    def sync_status(self) -> dict:
+        with self._sync_cond:
+            pending = self._sync_generation > self._sync_completed or self._sync_busy
+            failed = bool(self._sync_last_error) and self._sync_generation > self._sync_completed
+            return {
+                "pending": pending,
+                "failed": failed,
+                "error": self._sync_last_error,
+                "last_success": self._sync_last_success,
+            }
 
     def flush_sync(self, timeout: float = 60.0):
-        """等待异步同步完成，供测试或退出前使用。"""
+        """等待调用前已经产生的变更真正完成，不再额外制造一次无效同步。"""
         if not self.async_firewall:
             return True, ""
-        self.request_sync()
+        self._ensure_sync_worker()
+        with self._sync_cond:
+            target = self._sync_generation
         deadline = time.time() + timeout
         with self._sync_cond:
-            while self._sync_busy or self._sync_event.is_set():
+            while self._sync_completed < target or self._sync_busy:
                 remaining = deadline - time.time()
                 if remaining <= 0:
-                    return False, "等待防火墙同步超时"
+                    return False, self._sync_last_error or "等待防火墙同步超时"
                 self._sync_cond.wait(min(0.1, remaining))
-        return True, ""
+            return True, ""
 
     def _commit_firewall_change(self):
         """名单改动后的同步策略：界面线程不等待，后台合并写入。"""
@@ -950,13 +1207,13 @@ class Manager:
         if self.is_allowed(addr):
             return False, "该地址在允许名单中，已跳过"
         at = datetime.now()
-        if self.is_blocked(addr):
-            existing = self.store.find_entry("block", addr)
-            if existing and not existing.get("expires") and not expires:
+        existing = self.store.find_entry("block", addr)
+        if existing:
+            if not existing.get("expires") and not expires:
                 return False, "该地址已在封锁名单中"
             self.store.update_entry("block", addr,
                                     expires=expires.isoformat(timespec="seconds") if expires else None)
-            blocked_at = (existing or {}).get("added") or at.strftime("%Y-%m-%d %H:%M:%S")
+            blocked_at = existing.get("added") or at.strftime("%Y-%m-%d %H:%M:%S")
             if expires:
                 tail = "，到期时间 %s，时长 %s" % (
                     expires.strftime("%Y-%m-%d %H:%M:%S"),
@@ -964,7 +1221,10 @@ class Manager:
             else:
                 tail = "，永久封锁"
             self.log("[封锁] %s（%s），封锁时间 %s%s" % (addr, source, blocked_at, tail))
+            self.notify_change()
             return False, "该地址已在封锁名单中"
+        if self.is_blocked(addr):
+            return False, "该地址已被现有封锁网段或范围覆盖"
         if not is_admin():
             return False, "需要管理员权限才能修改防火墙"
         entry = {
@@ -991,12 +1251,82 @@ class Manager:
         self.notify_change()
         return True, ""
 
-    def unblock(self, addr: str, silent: bool = False):
+    def block_many(self, entries):
+        """批量新增封锁：一次校验、一次保存、一次同步、一次界面通知。"""
+        if not is_admin():
+            return [], [(str((x or {}).get("addr", "")), "需要管理员权限才能修改防火墙")
+                        for x in entries]
+        cfg = self.store.cfg
+        allow_scopes = [x.get("addr", "") for x in cfg["allow"]]
+        block_scopes = [x.get("addr", "") for x in cfg["block"]]
+        # 普通单 IP 使用哈希索引，避免批量导入时形成 O(n²) 的地址解析循环。
+        exact_blocks, ranged_blocks = set(), []
+        for scope in block_scopes:
+            if "/" not in scope and "-" not in scope:
+                exact_blocks.add(str(ipaddress.ip_address(scope)))
+            else:
+                ranged_blocks.append(scope)
+        accepted, skipped = [], []
+        now = datetime.now()
+        for raw in entries:
+            try:
+                addr = normalize_addr(str(raw.get("addr", "")))
+            except (AddrError, AttributeError) as exc:
+                skipped.append((str((raw or {}).get("addr", "")), str(exc)))
+                continue
+            if any(addr_overlap(scope, addr) for scope in allow_scopes):
+                skipped.append((addr, "该地址与允许名单重叠，已跳过"))
+                continue
+            is_exact = "/" not in addr and "-" not in addr
+            exact_key = str(ipaddress.ip_address(addr)) if is_exact else None
+            if is_exact:
+                covered = exact_key in exact_blocks or any(
+                    addr_overlap(scope, addr) for scope in ranged_blocks)
+            else:
+                # 网段/范围数量通常很少；只有这类条目需要与全部现有地址比对。
+                covered = any(addr_overlap(scope, addr) for scope in block_scopes)
+            if covered:
+                skipped.append((addr, "该地址已被现有封锁条目覆盖"))
+                continue
+            expires = raw.get("expires")
+            if isinstance(expires, datetime):
+                expires = expires.isoformat(timespec="seconds")
+            entry = {
+                "addr": addr,
+                "note": str(raw.get("note", "") or ""),
+                "source": str(raw.get("source", "手动") or "手动"),
+                "added": str(raw.get("added") or now.strftime("%Y-%m-%d %H:%M:%S")),
+                "expires": expires or None,
+            }
+            accepted.append(entry)
+            block_scopes.append(addr)
+            if is_exact:
+                exact_blocks.add(exact_key)
+            else:
+                ranged_blocks.append(addr)
+        added = self.store.add_entries("block", accepted)
+        if not added:
+            return [], skipped
+        ok, msg = self._commit_firewall_change()
+        if not ok:
+            self.store.remove_entries("block", [x["addr"] for x in added])
+            return [], skipped + [(x["addr"], "防火墙规则更新失败：%s" % msg) for x in added]
+        for entry in added:
+            expires = self.entry_expiry(entry)
+            tail = ("到期时间 %s" % expires.strftime("%Y-%m-%d %H:%M:%S")) if expires else "永久封锁"
+            self.log("[封锁] %s（%s），封锁时间 %s，%s" % (
+                entry["addr"], entry["source"], entry["added"], tail))
+        self.notify_change()
+        return added, skipped
+
+    def unblock(self, addr: str, silent: bool = False, notify: bool = True):
         """从封锁名单移除并收缩合并规则作用域，返回 (成功, 提示)。"""
         addr = normalize_addr(addr)
         entry = self.store.find_entry("block", addr)
         if entry is None:
             return True, ""
+        if not is_admin():
+            return False, "需要管理员权限才能修改防火墙"
         self.store.remove_entry("block", addr)
         ok, msg = self._commit_firewall_change()
         if not ok:
@@ -1008,7 +1338,8 @@ class Manager:
                 self.log("[解封] %s 已移出封锁名单（封锁时间 %s）" % (addr, entry.get("added")))
             else:
                 self.log("[解封] %s 已移出封锁名单" % addr)
-        self.notify_change()
+        if notify:
+            self.notify_change()
         return True, ""
 
     def auto_block(self, ip: str, reason: str, user: str = ""):
@@ -1023,10 +1354,11 @@ class Manager:
             ipaddress.ip_address(ip)
         except ValueError:
             return
-        last = self._dos_alerted.get(ip, 0)
-        if time.time() - last < 60:
-            return
-        self._dos_alerted[ip] = time.time()
+        with self._state_lock:
+            last = self._dos_alerted.get(ip, 0)
+            if time.time() - last < 60:
+                return
+            self._dos_alerted[ip] = time.time()
         expires = datetime.now() + timedelta(minutes=max(1, minutes))
         created, _ = self.block(ip, note="DoS 保护：并发连接 %d" % count, source="DoS保护", expires=expires)
         if created:
@@ -1039,7 +1371,7 @@ class Manager:
         except ValueError:
             return
         ip = str(ipobj)
-        cfg = self.store.cfg["auto"]
+        cfg = self.store.section("auto")
         if not cfg.get("enabled"):
             return
         if ip in ("127.0.0.1", "::1"):
@@ -1049,20 +1381,44 @@ class Manager:
         self.refresh_local_ips()
         if ip in self.local_ips:
             return
-        window = max(1, int(cfg.get("minutes") or 5)) * 60
-        attempts = max(1, int(cfg.get("attempts") or 10))
-        dq = self.fails[ip]
-        dq.append(when)
-        while dq and (when - dq[0]).total_seconds() > window:
-            dq.popleft()
-        if len(dq) >= attempts:
-            dq.clear()
-            self.auto_block(ip, "%d 次登录失败 / %d 分钟" % (attempts, max(1, int(cfg.get("minutes") or 5))), user)
+        window_minutes = _int_value(cfg.get("minutes"), 5, 1, 10080)
+        window = window_minutes * 60
+        attempts = _int_value(cfg.get("attempts"), 10, 1, 100000)
+        with self._state_lock:
+            dq = self.fails[ip]
+            dq.append(when)
+            while dq and (when - dq[0]).total_seconds() > window:
+                dq.popleft()
+            reached = len(dq) >= attempts
+            if reached:
+                dq.clear()
+        if reached:
+            self.auto_block(ip, "%d 次登录失败 / %d 分钟" % (attempts, window_minutes), user)
+
+    def _prune_state(self):
+        """清理长期运行积累的失败队列和 DoS 提示状态。"""
+        now = time.time()
+        with self._state_lock:
+            for ip in list(self.fails):
+                dq = self.fails[ip]
+                while dq:
+                    try:
+                        age = now - dq[0].timestamp()
+                    except (AttributeError, TypeError, ValueError):
+                        age = 7200
+                    if age <= 3600:
+                        break
+                    dq.popleft()
+                if not dq:
+                    self.fails.pop(ip, None)
+            for ip, alerted in list(self._dos_alerted.items()):
+                if now - alerted > 3600:
+                    self._dos_alerted.pop(ip, None)
 
     # ---- 到期清理 ----
     def expire_due(self):
         due = []
-        for item in self.store.cfg["block"]:
+        for item in self.store.entries("block"):
             exp = self.entry_expiry(item)
             if exp and exp <= datetime.now():
                 due.append(item)
@@ -1083,14 +1439,24 @@ class Manager:
         return True
 
     def _sweep_loop(self):
-        # 启动时先校准一次防火墙规则
-        self.reconcile()
+        try:
+            self.reconcile()
+        except Exception as exc:
+            self.log("[错误] 启动防火墙校准失败，将稍后重试：%s" % exc)
+        self._last_reconcile = time.time()
         while not self.watcher.stop_event.is_set():
             try:
                 self.expire_due()
+                self._prune_state()
+                if time.time() - self._last_reconcile >= 300:
+                    # 外部修改规则后也能自动恢复；仅写作用域，不重复做高开销迁移扫描。
+                    ok, msg = self._sync_firewall(force=True)
+                    if not ok:
+                        self.log("[警告] 定期防火墙校准失败：%s" % msg)
+                    self._last_reconcile = time.time()
             except Exception as exc:                            # pragma: no cover
-                self.log("[错误] 到期清理失败：%s" % exc)
-            time.sleep(30)
+                self.log("[错误] 后台维护任务失败：%s" % exc)
+            self.watcher.stop_event.wait(30)
 
     def reconcile(self):
         """把防火墙规则与封锁名单对齐，并把旧版按 IP 的规则合并进两条固定规则。"""
@@ -1116,7 +1482,7 @@ class Manager:
                 self.notify_change()
         elif existing:
             self.log("[警告] 发现 %d 条 IPAutoBlock_ 遗留规则，但读不到远端地址，已原样保留" % len(existing))
-        ok, msg = self._sync_firewall()
+        ok, msg = self._sync_firewall(force=True)
         if not ok:
             self.log("[错误] 合并防火墙规则失败：%s" % msg)
             return
@@ -1125,8 +1491,8 @@ class Manager:
             if not is_legacy_rule_name(name):
                 continue
             valid, invalid = split_remote_addresses(detail.get(name, ""))
-            if not valid:
-                self.log("[警告] 遗留规则 %s 的远端地址无法识别（%s），已保留未删除"
+            if not valid or invalid:
+                self.log("[警告] 遗留规则 %s 含无法识别的远端地址（%s），已保留未删除"
                          % (name, "、".join(invalid) or "空"))
                 continue
             legacy.append(name)
