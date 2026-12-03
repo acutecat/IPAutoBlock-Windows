@@ -1,7 +1,7 @@
-"""GitHub Actions 入口：在 runner 上固定模拟“非管理员 + 无安全日志权限”的环境。
+"""GitHub Actions 入口：固定模拟“非管理员 + 无安全日志权限”的环境。
 
-本地直接运行 tools/functional_test.py 仍按真实权限测试；CI 用本脚本，
-避免 GitHub 托管 runner 的权限、网卡和日志状态导致用例偶发失败。
+功能测试本身也会模拟防火墙；本入口另外固定权限、网卡和日志状态，
+避免 GitHub 托管 runner 与本机环境差异导致用例偶发失败。
 """
 import os
 import runpy

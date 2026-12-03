@@ -1,10 +1,10 @@
 # IP 自动封锁（Windows 版）
 
-![version](https://img.shields.io/badge/version-v1.1.1-1f6fd0)
+![version](https://img.shields.io/badge/version-v1.2.0-1f6fd0)
 ![CI](https://github.com/acutecat/IPAutoBlock-Windows/actions/workflows/ci.yml/badge.svg?branch=dev)
 ![release](https://img.shields.io/github/v/release/acutecat/IPAutoBlock-Windows?label=release)
 
-当前版本 **v1.1.1**。`main` 是稳定分支，`dev` 是开发分支；稳定版 exe 见 [Releases](https://github.com/acutecat/IPAutoBlock-Windows/releases/latest)，分支与发版规则见 [BRANCHING.md](BRANCHING.md)。
+当前版本 **v1.2.0**。`main` 是稳定分支，`dev` 是开发分支；稳定版 exe 见 [Releases](https://github.com/acutecat/IPAutoBlock-Windows/releases/latest)，分支与发版规则见 [BRANCHING.md](BRANCHING.md)。
 
 复刻群晖 DSM「自动封锁 / 拒绝服务（DoS）保护」模块的 Windows 工具。监视 Windows 安全日志中的登录失败事件，在设定时间内失败次数超阈值的来源 IP 会被自动写入 Windows 防火墙阻止规则，并按设定时长自动解封。
 
@@ -12,10 +12,10 @@
 
 ## 运行要求
 
-- Windows 7 SP1 / Server 2008 R2 及以上（x64），推荐 Windows 10 / Server 2016 及以上；需要管理员权限（读写安全日志、修改防火墙规则）。
+- Windows 10 / Server 2016 及以上（x64）；需要管理员权限（读写安全日志、修改防火墙规则）。当前发布链使用 Python 3.11 与 PyInstaller 6，不再承诺 Windows 7 / Server 2008 R2 兼容性。
 - 单文件 exe：`IPAutoBlock.exe`，双击后由 UAC 提权启动。
 - 未提权时程序仍可打开，但只能查看，顶部会提示「以管理员身份重新启动」。
-- 已把 `MSVCP140.dll` / `VCRUNTIME140.dll` 等 VC++ 运行库打进 exe，目标电脑无需单独安装；Server 2012 R2 等旧系统建议补装 `vc_redist.x64.exe` 与 UCRT 补丁 KB2999226。
+- 已把 `MSVCP140.dll` / `VCRUNTIME140.dll` 等 VC++ 运行库打进 exe，目标电脑无需单独安装。
 
 ## Windows Server 兼容性（QtCore DLL 加载失败修复）
 
@@ -29,7 +29,7 @@
 - 当前版本改用 **Qt 5.15（PyQt5）**：`Qt5Core.dll` 只依赖 VC++ 运行库和系统 UCRT，不依赖 ICU、不依赖 WinRT，Server 2016 / 2019 / 2022 可直接运行。
 - exe 内已打包 `MSVCP140.dll` / `MSVCP140_1.dll` / `VCRUNTIME140.dll` / `VCRUNTIME140_1.dll`，避免服务器没装 VC++ 运行库导致二次加载失败。
 - 打包入口改为 `launcher.py`：启动时若仍缺系统组件，不再弹 PyInstaller 的英文异常框，而是弹出中文提示（系统版本 / VC++ 运行库 / UCRT 补丁 / 先把 exe 复制到本地磁盘），并把完整 traceback 追加到 `%APPDATA%\IPAutoBlock\logs\startup.log`，方便把日志发回来定位。
-- 如果目标服务器是 **Server 2012 R2 / 2008 R2**，请先安装 `vc_redist.x64.exe`（Visual C++ 2015-2022）和 UCRT 补丁 KB2999226；Server Core（无桌面体验）没有托盘，关闭窗口会直接退出，后台常驻需配合计划任务或 `--minimized`。
+- Server Core（无桌面体验）没有托盘，关闭窗口会直接退出，后台常驻需配合计划任务或 `--minimized`。Windows 7 / Server 2008 R2 / Server 2012 R2 不在当前发布版本的支持范围内。
 
 ## 功能
 
@@ -50,21 +50,21 @@
 1. 后台线程每 6 秒执行一次：
 
    ```
-   wevtutil qe Security "/q:*[System[(EventID=4625 or EventID=4771) and TimeCreated[timediff(@SystemTime) <= N]]]" /rd:true /f:xml /c:2000
+   wevtutil qe Security "/q:*[System[(EventID=4625 or EventID=4771) and EventRecordID > N]]" /rd:false /f:xml /c:5000
    ```
 
-   只取最近 `max(10, 2 × 统计分钟)` 分钟内的事件（按时间过滤，避免被其他类型事件挤掉），
+   启动时取最近 `max(10, 2 × 统计分钟)` 分钟内的事件做回溯；建立基线后按 `EventRecordID` 正序增量续读，每批最多 5000 条，避免高频事件越过单次查询上限后丢失。每分钟再检查一次最近事件，用于识别日志清空或轮转。
    解析 4625（登录失败）与 4771（Kerberos 预认证失败）中的 `IpAddress`，按 IP 统计失败次数。
 
    **启动回溯**：程序启动时会把这个窗口内已经发生的失败事件一并计入，所以"重启前的攻击"同样能被识别和封锁，不再像早期版本那样把历史当成基线丢弃。
 
-2. 防火墙里始终只有两条固定规则：`IPAutoBlock_Block_In` 和 `IPAutoBlock_Block_Out`。所有被封锁地址都放在这两条规则的 `RemoteAddress` 作用域里；新增封锁、手动解封、到期解封都只更新作用域，不再创建或删除单 IP 规则。规则数量恒为 2，不随封锁地址增长。
+2. 防火墙里始终只有两条固定规则：`IPAutoBlock_Block_In` 和 `IPAutoBlock_Block_Out`。所有被封锁地址都放在这两条规则的 `RemoteAddress` 作用域里；新增封锁、手动解封、到期解封都只更新作用域，不再创建或删除单 IP 规则。规则数量恒为 2，不随封锁地址增长。后台合并同步并在界面显示等待、成功或失败状态，失败自动重试，退出前会等待最后的变更；每 5 分钟再校准一次。
 
 3. 每条封锁记录同时保存「封锁时间」（`added`，精确到秒）和「到期时间」（`expires`，永久封锁为空）；运行日志会写成 `[封锁] IP（来源），封锁时间 2026-11-25 14:00:00，到期时间 2026-11-25 14:30:00，时长 30 分钟`，永久封锁则显示 `永久封锁`。后台每 30 秒检查一次，到期后从作用域移除并移出封锁名单，解封日志也会带原封锁时间。
 
 4. DoS 保护：每 3 秒采样 `netstat -ano -p TCP`，统计单个远端 IP 的并发 TCP 连接数，超过阈值即临时封锁。Windows 防火墙没有 DSM 的 SYN 泛洪计数接口，故用并发连接数近似。
 
-5. 安全护栏：`127.0.0.1`、`::1`、本机网卡地址、允许名单内的地址永远不会被自动封锁，避免把自己锁在门外。
+5. 安全护栏：`127.0.0.1`、`::1`、本机网卡地址、允许名单内的地址不会被自动封锁。允许名单与封锁网段/范围存在交集时会明确拒绝冲突操作，避免界面显示已允许、实际仍被网段封锁；已被某个封锁网段覆盖的地址不会重复生成单 IP 记录。
 
 ## 后台运行与托盘
 
@@ -96,7 +96,7 @@
 
 - 配置：`%APPDATA%\IPAutoBlock\config.json`
 - 配置备份：`%APPDATA%\IPAutoBlock\backups\config-*.json`（最近 10 份）、`config.json.bak`
-- 日志：`%APPDATA%\IPAutoBlock\logs\app.log`
+- 日志：`%APPDATA%\IPAutoBlock\logs\app.log`（单份达到 5 MB 后轮转，保留最近 5 份；启动错误日志超过 2 MB 时保留一份 `.old`）
 - 防火墙规则：`IPAutoBlock_Block_In` / `IPAutoBlock_Block_Out`（升级完成后旧版 `IPAutoBlock_In_*` / `IPAutoBlock_Out_*` 会被清理）
 
 完全清理（管理员 PowerShell）：
@@ -126,11 +126,11 @@ IPAutoBlock/
 
 ## 自行打包
 
-需要 Python 3.10+（含 PyQt5 与 PyInstaller）。发版前先改 `version.py` 的 `APP_VERSION`，`build.ps1` 会把它写进 exe 文件属性，同时显示在主窗口、托盘和关于窗口。
+需要 Python 3.10+（含 PyQt5 与 PyInstaller），依赖版本已在 `requirements.txt` 锁定。发版前先改 `version.py` 的 `APP_VERSION`，`build.ps1` 会把它写进 exe 文件属性，同时显示在主窗口、托盘和关于窗口。
 
 ```powershell
 python -m venv C:\Users\<你>\ipab-qt5
-python -m pip --python C:\Users\<你>\ipab-qt5\Scripts\python.exe install "PyQt5==5.15.11" "PyQt5-Qt5>=5.15.2,<5.16" pyinstaller pillow
+python -m pip --python C:\Users\<你>\ipab-qt5\Scripts\python.exe install -r requirements.txt
 python tools\make_ico_from_png.py   # 从 app_icon.png 生成 build\app_icon.ico
 .\build.ps1
 ```
@@ -160,7 +160,7 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin ^
 
    若「失败」为「无」，在 `secpol.msc` → 本地策略 → 审核策略 →「审核登录事件」勾选「失败」，或执行 `auditpol /set /subcategory:"登录" /failure:enable`。策略生效后需要产生新的失败登录才会写日志，旧的空档补不回来。
 3. **事件里没有来源 IP**。控制台本地登录失败、部分服务账户登录的 `IpAddress` 为 `-`，这类事件没有可封锁对象，程序会跳过（日志里不会出现对应记录）。
-4. **日志被其他事件挤掉**。旧版本固定取最新 300 条，安全日志事件量大时窗口可能只覆盖几秒。现在查询改为按 `timediff` 时间过滤、上限 2000 条，不再受其他事件数量影响。
+4. **日志被其他事件挤掉**。旧版本固定取最新 300 条，安全日志事件量大时窗口可能只覆盖几秒。当前版本启动回溯后按 `EventRecordID` 分批续读，避免一轮新增事件超过查询上限后直接丢失。
 
 想核对"到底有没有记录"，可直接在「最近的登录失败记录」里选 24 小时 / 7 天刷新；也可以在管理员 PowerShell 里手工验证：
 

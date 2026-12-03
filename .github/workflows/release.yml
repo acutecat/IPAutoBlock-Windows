@@ -39,15 +39,25 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
-      - name: Build exe
+      - name: Read version and prevent release overwrite
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $version = (python -c "import version; print(version.APP_VERSION)").Trim()
           if ($version -notmatch '^\d+\.\d+\.\d+$') {
             throw "version.py 中的 APP_VERSION 必须是 x.y.z，当前：$version"
           }
+          $tag = "v$version"
           "IPAB_VERSION=$version" >> $env:GITHUB_ENV
-          .\build.ps1
+          gh release view $tag --repo ${{ github.repository }} 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            throw "Release $tag 已存在，请提升 version.py 的版本号，禁止覆盖已发布产物。"
+          }
+
+      - name: Build exe
+        shell: pwsh
+        run: .\build.ps1
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -67,11 +77,6 @@ jobs:
           $asset = Join-Path $PWD "dist\IPAutoBlock-$tag.exe"
           Copy-Item -LiteralPath $exe -Destination $asset -Force
           $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLower()
-          $notes = "IP 自动封锁 v$version`n`n- 单文件 Windows x64 exe（UAC 提权）`n- SHA256: $hash`n- 源码: https://github.com/acutecat/IPAutoBlock-Windows/tree/main"
-          gh release view $tag --json tagName *> $null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create $tag $asset --title "IP 自动封锁 $tag" --notes $notes --latest
-          } else {
-            gh release upload $tag $asset --clobber
-            gh release edit $tag --title "IP 自动封锁 $tag" --notes $notes --latest
-          }
+          $notes = "IP 自动封锁 v$version`n`n- 单文件 Windows x64 exe（UAC 提权）`n- SHA256: $hash`n- 源码提交: ${{ github.sha }}`n- 构建运行: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          gh release create $tag $asset --target ${{ github.sha }} --title "IP 自动封锁 $tag" --notes $notes --latest
+          if ($LASTEXITCODE -ne 0) { throw "创建 Release $tag 失败" }

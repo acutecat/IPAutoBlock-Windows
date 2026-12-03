@@ -39,3 +39,6 @@ jobs:
 
       - name: Run functional tests
         run: python tools/ci_runner.py
+
+      - name: Run performance and longevity tests
+        run: python tools/performance_test.py
