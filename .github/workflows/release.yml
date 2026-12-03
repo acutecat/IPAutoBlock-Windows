@@ -51,7 +51,10 @@ jobs:
           $tag = "v$version"
           "IPAB_VERSION=$version" >> $env:GITHUB_ENV
           gh release view $tag --repo ${{ github.repository }} 2>$null
-          if ($LASTEXITCODE -eq 0) {
+          $releaseExists = $LASTEXITCODE -eq 0
+          # “Release 不存在”时 gh 返回 1；这是预期分支，不能让它成为步骤最终退出码。
+          $global:LASTEXITCODE = 0
+          if ($releaseExists) {
             throw "Release $tag 已存在，请提升 version.py 的版本号，禁止覆盖已发布产物。"
           }
 
