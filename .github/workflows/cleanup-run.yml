@@ -1,0 +1,21 @@
+name: chore 清理旧运行
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/cleanup-run.yml'
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  delete-run:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete targeted workflow run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api --method DELETE "repos/${{ github.repository }}/actions/runs/47040464381" && echo "deleted"
