@@ -1,10 +1,10 @@
 # IP 自动封锁（Windows 版）
 
-![version](https://img.shields.io/badge/version-v1.2.0-1f6fd0)
+![version](https://img.shields.io/badge/version-v1.2.1-1f6fd0)
 ![CI](https://github.com/acutecat/IPAutoBlock-Windows/actions/workflows/ci.yml/badge.svg?branch=dev)
 ![release](https://img.shields.io/github/v/release/acutecat/IPAutoBlock-Windows?label=release)
 
-当前版本 **v1.2.0**。`main` 是稳定分支，`dev` 是开发分支；稳定版 exe 见 [Releases](https://github.com/acutecat/IPAutoBlock-Windows/releases/latest)，分支与发版规则见 [BRANCHING.md](BRANCHING.md)。
+当前版本 **v1.2.1**。`main` 是稳定分支，`dev` 是开发分支；稳定版 exe 见 [Releases](https://github.com/acutecat/IPAutoBlock-Windows/releases/latest)，分支与发版规则见 [BRANCHING.md](BRANCHING.md)。
 
 复刻群晖 DSM「自动封锁 / 拒绝服务（DoS）保护」模块的 Windows 工具。监视 Windows 安全日志中的登录失败事件，在设定时间内失败次数超阈值的来源 IP 会被自动写入 Windows 防火墙阻止规则，并按设定时长自动解封。
 
@@ -70,7 +70,7 @@
 
 - 点窗口右上角关闭（X）不会退出程序，而是收进系统托盘，后台线程继续读日志、写防火墙规则、清理到期封锁；首次收起会弹一次说明气泡。
 - 托盘图标：双击或单击恢复主窗口；右键菜单为「打开主界面 / 立即检查 / 打开日志目录 / 关于本程序 / 退出」。
-- 「关于本程序」显示软件名、`Copyright © 2025-当前年份 GK.2`、使用限制（禁止商业项目 / 批量部署 / 二次打包分发、禁止逆向篡改）与权利声明，是独立弹窗，不占主界面空间。
+- 「关于本程序」显示软件名、`Copyright © 2025-当前年份 GK.2` 和 GK.2 宽松署名许可：允许修改、二次开发、闭源及商业部署；完整程序、修改版本或任意代码片段均须署名 GK.2。可点击「查看完整协议」阅读内嵌的完整许可文本。
 - 托盘悬停提示会显示当前已封锁地址数量，非管理员时附带「权限不足」。
 - 真正退出只有两条路：托盘菜单「退出」，或任务管理器结束进程。退出时会保存配置并停止监视线程。
 - 每次封锁（自动封锁 / 手动封锁 / DoS 保护）都会弹气泡通知；2.5 秒内连续封锁只弹第一条，避免刷屏，完整记录写进运行日志。
@@ -111,6 +111,7 @@ Remove-Item "$env:APPDATA\IPAutoBlock" -Recurse -Force
 ```
 IPAutoBlock/
 ├─ version.py        版本号唯一来源（APP_VERSION）
+├─ app_license.py    关于窗口内嵌的完整开源许可文本
 ├─ launcher.py       打包入口：捕获 Qt 加载失败并给出中文提示 / 写 startup.log
 ├─ main.py           主界面、设置与名单逻辑
 ├─ qtui.py           DSM 风格控件、允许 / 封锁名单窗口、关于窗口
@@ -121,6 +122,7 @@ IPAutoBlock/
 ├─ .github\workflows\ci.yml      开发/PR 自动测试
 ├─ .github\workflows\release.yml 稳定分支自动构建 + 发 Release
 ├─ BRANCHING.md      开发分支 / 稳定分支 / 发版规则
+├─ LICENSE           GK.2 宽松署名许可协议 1.0
 └─ tools/            开发辅助（界面截图、功能自测、图标生成）
 ```
 
@@ -183,12 +185,23 @@ wevtutil qe Security "/q:*[System[(EventID=4625 or EventID=4771) and TimeCreated
 - 首次使用建议先把管理终端的 IP 加入允许名单，再启用自动封锁。
 - 程序只修改 `IPAutoBlock_Block_In` / `IPAutoBlock_Block_Out` 两条规则，并清理旧版 `IPAutoBlock_In_*` / `IPAutoBlock_Out_*` 规则；不会修改其他防火墙规则。
 
-## 版权与使用限制
+## 开源许可
+
+本项目采用 **GK.2 宽松署名许可协议 1.0**（GK.2 Permissive Attribution License 1.0），完整文本见仓库根目录 [LICENSE](LICENSE)，也可以在程序的「关于本程序 → 查看完整协议」中阅读。
 
 ```text
 IP 自动封锁工具
 Copyright © 2025-当前年份 GK.2
-禁止用于商业项目、批量部署、二次打包分发。 禁止逆向、篡改程序。
-GK.2 All rights reserved. GK.2保留所有权利.
+
+允许使用、复制、修改、二次开发、批量部署、闭源及商业使用，无须另行授权或付费。
+使用完整程序、修改版本或任意代码片段，均须明确署名 GK.2 并保留本许可声明。
+衍生作品可另选协议，不强制开源，但不得删除或隐藏 GK.2 署名。
+```
+
+是否署名与使用范围无关：只要复制、改写或部署了本项目的任何代码片段，就必须署名。署名方式可以是源码中的 `Based on IPAutoBlock-Windows by GK.2`，或程序、文档、部署说明中的「GK.2 / 基于 IPAutoBlock-Windows」。
+
+```text
+GK.2 Permissive Attribution License 1.0
+Copyright © 2025-2026 GK.2
 ```
 

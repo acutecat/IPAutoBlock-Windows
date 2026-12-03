@@ -9,10 +9,11 @@ from PyQt5.QtGui import (QColor, QFont, QFontMetrics, QIcon, QIntValidator,
 from PyQt5.QtWidgets import (QAbstractItemView, QAction, QApplication, QCheckBox, QComboBox,
                              QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
                              QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
-                             QPushButton, QSizePolicy, QStackedWidget, QTabBar,
+                             QPlainTextEdit, QPushButton, QSizePolicy, QStackedWidget, QTabBar,
                              QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout,
                              QWidget)
 
+import app_license
 import core
 import version
 
@@ -777,6 +778,45 @@ class ListWindow(QDialog):
         self.move(geometry.topLeft())
 
 
+class LicenseDialog(QDialog):
+    """完整开源许可；文本内嵌在程序中，单文件 exe 也可直接查看。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("开源许可协议")
+        self.setModal(True)
+        self.resize(680, 560)
+        self.setMinimumSize(520, 420)
+        self.setFont(app_font(9))
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(10)
+
+        title = QLabel(app_license.LICENSE_NAME)
+        title.setFont(app_font(12, True))
+        title.setStyleSheet("color:%s;" % BLUE)
+        root.addWidget(title)
+
+        subtitle = QLabel(app_license.LICENSE_NAME_EN)
+        subtitle.setStyleSheet("color:%s;" % MUTED)
+        root.addWidget(subtitle)
+
+        self.editor = QPlainTextEdit()
+        self.editor.setReadOnly(True)
+        self.editor.setPlainText(app_license.LICENSE_TEXT)
+        root.addWidget(self.editor, 1)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        close_btn = QPushButton("关闭")
+        close_btn.setObjectName("primary")
+        close_btn.setMinimumWidth(88)
+        close_btn.clicked.connect(self.accept)
+        buttons.addWidget(close_btn)
+        root.addLayout(buttons)
+
+
 class AboutDialog(QDialog):
     """关于本程序（仅从托盘菜单打开，不改动主界面）。"""
 
@@ -785,7 +825,7 @@ class AboutDialog(QDialog):
         self.setWindowTitle("关于本程序 · v%s" % version.APP_VERSION)
         self.setObjectName("about")
         self.setModal(True)
-        self.setFixedWidth(470)
+        self.setFixedWidth(560)
         self.setFont(app_font(9))
         self.setStyleSheet("QDialog#about{background-color:%s;}" % WHITE)
 
@@ -820,18 +860,32 @@ class AboutDialog(QDialog):
         root.addWidget(self.copyright_label)
         root.addSpacing(14)
 
-        self.warn_label = QLabel("禁止用于商业项目、批量部署、二次打包分发。 禁止逆向、篡改程序。")
-        self.warn_label.setAlignment(Qt.AlignCenter)
-        self.warn_label.setWordWrap(True)
-        self.warn_label.setStyleSheet("color:%s;" % TEXT)
-        root.addWidget(self.warn_label)
+        self.license_label = QLabel(app_license.LICENSE_NAME)
+        self.license_label.setAlignment(Qt.AlignCenter)
+        self.license_label.setFont(app_font(10, True))
+        self.license_label.setStyleSheet("color:%s;" % BLUE)
+        root.addWidget(self.license_label)
         root.addSpacing(10)
 
-        self.rights_label = QLabel("GK.2 All rights reserved. GK.2保留所有权利.")
-        self.rights_label.setAlignment(Qt.AlignCenter)
-        self.rights_label.setWordWrap(True)
-        self.rights_label.setStyleSheet("color:%s;" % SUBTLE)
-        root.addWidget(self.rights_label)
+        self.permission_label = QLabel("允许使用、复制、修改、二次开发、闭源及商业部署。")
+        self.permission_label.setAlignment(Qt.AlignCenter)
+        self.permission_label.setWordWrap(True)
+        self.permission_label.setStyleSheet("color:%s;" % TEXT)
+        root.addWidget(self.permission_label)
+        root.addSpacing(8)
+
+        self.attribution_label = QLabel("使用完整程序、修改版本或任意代码片段，均须署名 GK.2。")
+        self.attribution_label.setAlignment(Qt.AlignCenter)
+        self.attribution_label.setWordWrap(True)
+        self.attribution_label.setStyleSheet("color:%s;" % TEXT)
+        root.addWidget(self.attribution_label)
+        root.addSpacing(8)
+
+        self.derivatives_label = QLabel("衍生项目可另选协议，无需强制开源，但须保留 GK.2 署名和许可声明。")
+        self.derivatives_label.setAlignment(Qt.AlignCenter)
+        self.derivatives_label.setWordWrap(True)
+        self.derivatives_label.setStyleSheet("color:%s;" % SUBTLE)
+        root.addWidget(self.derivatives_label)
         root.addSpacing(16)
 
         line = QFrame()
@@ -841,6 +895,10 @@ class AboutDialog(QDialog):
         root.addSpacing(12)
 
         buttons = QHBoxLayout()
+        self.license_button = QPushButton("查看完整协议")
+        self.license_button.setObjectName("link")
+        self.license_button.clicked.connect(self._show_license)
+        buttons.addWidget(self.license_button)
         buttons.addStretch(1)
         close_btn = QPushButton("关闭")
         close_btn.setObjectName("primary")
@@ -848,3 +906,6 @@ class AboutDialog(QDialog):
         close_btn.clicked.connect(self.accept)
         buttons.addWidget(close_btn)
         root.addLayout(buttons)
+
+    def _show_license(self):
+        LicenseDialog(self).exec_()

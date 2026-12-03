@@ -372,8 +372,21 @@ if window.tray is not None:
     check("关于窗口包含软件名", "IP 自动封锁工具" in texts, texts)
     check("关于窗口包含版本号", "版本 v%s" % version.APP_VERSION in texts, texts)
     check("关于窗口版权年份", "Copyright © 2025-%d GK.2" % datetime.now().year in texts, texts)
-    check("关于窗口包含使用限制", "禁止逆向" in texts and "禁止用于商业项目" in texts, texts)
-    check("关于窗口包含权利声明", "All rights reserved" in texts, texts)
+    check("关于窗口使用宽松署名许可", qtui.app_license.LICENSE_NAME in texts, texts)
+    check("关于窗口允许二次开发部署", "二次开发" in texts and "商业部署" in texts, texts)
+    check("关于窗口要求任意代码片段署名", "任意代码片段" in texts and "署名 GK.2" in texts, texts)
+    check("关于窗口移除旧限制", "禁止用于商业项目" not in texts and "禁止逆向" not in texts, texts)
+    check("关于窗口提供完整协议按钮", about.license_button.text() == "查看完整协议")
+    license_dlg = qtui.LicenseDialog(about)
+    license_text = license_dlg.editor.toPlainText()
+    check("完整协议允许闭源商业二次开发",
+          all(text in license_text for text in ("二次开发", "闭源", "商业项目", "批量部署")), license_text[:160])
+    check("完整协议强制任意代码片段署名",
+          "任意代码片段" in license_text and "均须明确署名“GK.2”" in license_text, license_text[:260])
+    with open(os.path.join(os.path.dirname(qtui.__file__), "LICENSE"), encoding="utf-8") as fh:
+        license_file = fh.read()
+    check("仓库协议与程序内协议一致", license_file == qtui.app_license.LICENSE_TEXT)
+    license_dlg.reject()
     about.reject()
     window.close()
     qapp.processEvents()
