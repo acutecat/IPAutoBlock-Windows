@@ -191,7 +191,7 @@ wevtutil qe Security "/q:*[System[(EventID=4625 or EventID=4771) and TimeCreated
 
 ```text
 IP 自动封锁工具
-Copyright © 2025-当前年份 GK.2
+Copyright © 2025-2026 GK.2
 
 允许使用、复制、修改、二次开发、批量部署、闭源及商业使用，无须另行授权或付费。
 使用完整程序、修改版本或任意代码片段，均须明确署名 GK.2 并保留本许可声明。
