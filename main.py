@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import ctypes
 import os
+import queue
 import sys
 import threading
 import time
@@ -27,6 +28,8 @@ class Bridge(QObject):
     log = pyqtSignal(str)
     changed = pyqtSignal()
     failures = pyqtSignal(object)
+    ifaces = pyqtSignal(object)
+    autostart = pyqtSignal(object)
 
 
 class App(QMainWindow):
@@ -49,6 +52,8 @@ class App(QMainWindow):
         self.bridge.log.connect(self.append_log)
         self.bridge.changed.connect(self.on_manager_change)
         self.bridge.failures.connect(self.show_failures)
+        self.bridge.ifaces.connect(self.set_ifaces)
+        self.bridge.autostart.connect(self.autostart_result)
         self.manager = core.Manager(self.store, log_cb=self.bridge.log.emit,
                                     async_firewall=True)
         self.manager.set_change_callback(lambda: self.bridge.changed.emit())
@@ -57,9 +62,21 @@ class App(QMainWindow):
         self._evtx_path = ""
         self._closing = False
         self._quit = False
+        self._loading = False
+        self._settings_error = ""
+        self._list_refresh_pending = False
+        self._fail_query_seq = 0
+        self._fail_query_running = False
+        self._fail_query_pending = False
+        self._autostart_busy = False
+        self._iface_seq = 0
         self.tray = None
         self._tray_tip_shown = False
         self._last_block_notify = 0.0
+        self._log_queue = queue.Queue()
+        self._log_thread = threading.Thread(target=self._log_writer, daemon=True,
+                                            name="UiLogWriter")
+        self._log_thread.start()
 
         self._build_ui()
         self.load_vars()
@@ -349,18 +366,38 @@ class App(QMainWindow):
             self.fail_tip.setText("读取失败：当前是标准用户，Windows 安全日志拒绝访问。"
                                   "请点右上角「以管理员身份重新启动」后重试。")
             return
+        self._fail_query_seq += 1
+        if self._fail_query_running:
+            self._fail_query_pending = True
+            return
+        seq = self._fail_query_seq
         minutes = int(self.combo_fail.currentData() or 1440)
         path = self._evtx_path
+        self._fail_query_running = True
         self.fail_tip.setText("正在读取最近的登录失败事件…")
 
         def work():
-            rc, events, err = core.query_failures(minutes=minutes, path=path)
-            self.bridge.failures.emit((events, err, path))
+            try:
+                rc, events, err = core.query_failures(minutes=minutes, path=path)
+                self.bridge.failures.emit((events, err, path, seq))
+            except Exception as exc:
+                self.bridge.failures.emit(([], str(exc), path, seq))
 
-        threading.Thread(target=work, daemon=True).start()
+        threading.Thread(target=work, daemon=True, name="FailureQuery").start()
 
     def show_failures(self, payload):
-        events, err, path = payload
+        if len(payload) == 3:
+            events, err, path = payload
+            seq = self._fail_query_seq
+        else:
+            events, err, path, seq = payload
+        self._fail_query_running = False
+        pending = self._fail_query_pending
+        self._fail_query_pending = False
+        if seq != self._fail_query_seq:
+            if pending and not self._closing:
+                QTimer.singleShot(0, self.refresh_failures)
+            return
         if err:
             self.fail_events = []
             self.fail_table.setRowCount(0)
@@ -380,6 +417,8 @@ class App(QMainWindow):
         more = "，仅显示最近 300 条" if len(events) > 300 else ""
         self.fail_tip.setText("共 %d 条失败记录 · %s%s" % (len(events), source, more))
         self.append_log("[信息] 读取到最近登录失败记录 %d 条（%s）" % (len(events), source))
+        if pending and not self._closing:
+            QTimer.singleShot(0, self.refresh_failures)
 
     def block_selected_failures(self):
         model = self.fail_table.selectionModel()
@@ -396,15 +435,14 @@ class App(QMainWindow):
         if not core.is_admin():
             self.fail_tip.setText("需要管理员权限才能写入防火墙规则，请先以管理员身份重新启动。")
             return
-        added = skipped = 0
-        for ip in ips:
-            ok, msg = self.manager.block(ip, note="从失败记录加入", source="手动")
-            if ok:
-                added += 1
-            else:
-                skipped += 1
-                if msg:
-                    self.append_log("[信息] %s 未加入封锁：%s" % (ip, msg))
+        added_entries, skipped_entries = self.manager.block_many([
+            {"addr": ip, "note": "从失败记录加入", "source": "手动", "expires": None}
+            for ip in ips
+        ])
+        added, skipped = len(added_entries), len(skipped_entries)
+        for ip, msg in skipped_entries:
+            if msg:
+                self.append_log("[信息] %s 未加入封锁：%s" % (ip, msg))
         self.append_log("[封锁] 失败记录中选中 %d 个地址，新增 %d 个，跳过 %d 个" % (len(ips), added, skipped))
         self.fail_tip.setText("已处理 %d 个地址：新增封锁 %d 个，跳过 %d 个。" % (len(ips), added, skipped))
 
@@ -561,56 +599,71 @@ class App(QMainWindow):
 
     # ------------------------------------------------------------ 数据
     def auto_expiry_minutes(self) -> int:
-        """自动解封设置（分钟）；0 表示永久。"""
-        if not self.store.cfg["auto"].get("expiry", True):
-            return 0
-        return max(0, int(self.store.cfg["auto"].get("days") or 0)) * 1440
+        return self.manager.auto_expiry_minutes()
 
     def auto_expiry_days(self) -> int:
-        return max(0, int(self.store.cfg["auto"].get("days") or 0))
+        return max(1, int(self.store.cfg["auto"].get("days") or 1))
 
     def auto_expiry_text(self) -> str:
         minutes = self.auto_expiry_minutes()
         return core.human_duration(minutes) if minutes else "永久（未启用封锁过期）"
 
     def load_vars(self):
-        cfg = self.store.cfg
-        auto, dos = cfg["auto"], cfg["dos"]
-        self.chk_auto.setChecked(bool(auto.get("enabled", True)))
-        self.edit_attempts.setText(str(auto.get("attempts", 10)))
-        self.edit_minutes.setText(str(auto.get("minutes", 5)))
-        self.chk_expiry.setChecked(bool(auto.get("expiry", True)))
-        raw_days = auto.get("days")
-        if raw_days is None:
-            old_minutes = int(auto.get("expiry_minutes") or 1440)
-            raw_days = max(1, (old_minutes + 1439) // 1440)
-        self.edit_expiry_value.setText(str(max(1, int(raw_days or 1))))
-        self.chk_dos.setChecked(bool(dos.get("enabled", False)))
-        self.edit_threshold.setText(str(dos.get("threshold", 100)))
-        self.edit_dos_minutes.setText(str(dos.get("block_minutes", 30)))
-        self.chk_autostart.setChecked(bool(cfg.get("autostart", False)))
-        self.load_ifaces(dos.get("interface") or "")
+        self._loading = True
+        try:
+            cfg = self.store.cfg
+            auto, dos = cfg["auto"], cfg["dos"]
+            self.chk_auto.setChecked(bool(auto.get("enabled", True)))
+            self.edit_attempts.setText(str(auto.get("attempts", 10)))
+            self.edit_minutes.setText(str(auto.get("minutes", 5)))
+            self.chk_expiry.setChecked(bool(auto.get("expiry", True)))
+            self.edit_expiry_value.setText(str(auto.get("days", 1)))
+            self.chk_dos.setChecked(bool(dos.get("enabled", False)))
+            self.edit_threshold.setText(str(dos.get("threshold", 100)))
+            self.edit_dos_minutes.setText(str(dos.get("block_minutes", 30)))
+            self.chk_autostart.setChecked(bool(cfg.get("autostart", False)))
+            self.load_ifaces(dos.get("interface") or "")
+        finally:
+            self._loading = False
 
     def load_ifaces(self, current: str):
-        labels = ["全部网络接口"]
-        rc, out = core.run_hidden([
-            core.system_exe("powershell"), "-NoProfile", "-NonInteractive", "-Command",
-            "Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | "
-            "ForEach-Object { \"$($_.InterfaceAlias)|$($_.IPAddress)\" }",
-        ], timeout=45)
-        for line in out.splitlines():
-            if "|" not in line:
-                continue
-            alias, ip = line.split("|", 1)
-            alias, ip = alias.strip(), ip.strip()
-            if ip.startswith("127.") or ip.startswith("169.254"):
-                continue
-            labels.append("%s (%s)" % (alias, ip))
-        self.combo_iface.clear()
-        self.combo_iface.addItems(labels)
-        if current and current not in labels:
-            self.combo_iface.addItem(current)
-        self.combo_iface.setCurrentText(current or "全部网络接口")
+        self._iface_seq += 1
+        seq = self._iface_seq
+        self.set_ifaces((["全部网络接口"], current, seq))
+
+        def work():
+            labels = ["全部网络接口"]
+            rc, out = core.run_hidden([
+                core.system_exe("powershell"), "-NoProfile", "-NonInteractive", "-Command",
+                "Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | "
+                "ForEach-Object { \"$($_.InterfaceAlias)|$($_.IPAddress)\" }",
+            ], timeout=45)
+            if rc == 0:
+                for line in out.splitlines():
+                    if "|" not in line:
+                        continue
+                    alias, ip = line.split("|", 1)
+                    alias, ip = alias.strip(), ip.strip()
+                    if ip.startswith("127.") or ip.startswith("169.254"):
+                        continue
+                    labels.append("%s (%s)" % (alias, ip))
+            self.bridge.ifaces.emit((labels, current, seq))
+
+        threading.Thread(target=work, daemon=True, name="InterfaceQuery").start()
+
+    def set_ifaces(self, payload):
+        labels, current, seq = payload
+        if seq != self._iface_seq:
+            return
+        self.combo_iface.blockSignals(True)
+        try:
+            self.combo_iface.clear()
+            self.combo_iface.addItems(labels)
+            if current and current not in labels:
+                self.combo_iface.addItem(current)
+            self.combo_iface.setCurrentText(current or "全部网络接口")
+        finally:
+            self.combo_iface.blockSignals(False)
 
     def sync_states(self):
         auto_on = self.chk_auto.isChecked()
@@ -636,7 +689,7 @@ class App(QMainWindow):
         self.combo_iface.currentIndexChanged.connect(lambda _index: self.autosave_settings())
 
     def autosave_settings(self):
-        if not self._closing:
+        if not self._closing and not self._loading:
             self.save_settings(quiet=True)
 
     # ------------------------------------------------------------ 引擎
@@ -654,42 +707,71 @@ class App(QMainWindow):
     def append_log(self, message: str):
         text = "%s  %s" % (core.now_str("%H:%M:%S"), message)
         self.log_edit.appendPlainText(text)
-        try:
-            core.LOG_DIR.mkdir(parents=True, exist_ok=True)
-            with open(core.LOG_DIR / "app.log", "a", encoding="utf-8") as fh:
-                fh.write("%s  %s\n" % (core.now_str(), message))
-        except Exception:
-            pass
+        self._log_queue.put("%s  %s" % (core.now_str(), message))
         section = getattr(self, "log_section", None)
         if section is not None and (message.startswith("[警告]") or message.startswith("[错误]")):
             section.set_expanded(True)
         if message.startswith("[封锁]") and "（恢复）" not in message:
             self.notify_block(message[len("[封锁]"):].strip())
 
+    def _log_writer(self):
+        while True:
+            line = self._log_queue.get()
+            if line is None:
+                return
+            try:
+                core.append_file_log(core.LOG_DIR / "app.log", line)
+            except Exception:
+                pass
+
     def on_manager_change(self):
         self.update_status()
+        if self.list_window is not None and not self._list_refresh_pending:
+            self._list_refresh_pending = True
+            QTimer.singleShot(100, self._refresh_list_window)
+
+    def _refresh_list_window(self):
+        self._list_refresh_pending = False
         if self.list_window is not None:
             self.list_window.refresh()
 
     def update_status(self):
         cfg = self.store.cfg
+        sync = self.manager.sync_status()
         parts = ["自动封锁" + ("运行中" if cfg["auto"].get("enabled") else "已停用")]
         if cfg["dos"].get("enabled"):
             parts.append("DoS 保护运行中")
         parts.append("已封锁 %d 个地址" % len(cfg["block"]))
-        if self.manager.last_check:
-            parts.append("上次检查 " + self.manager.last_check.strftime("%H:%M:%S"))
+        if sync.get("failed"):
+            parts.append("防火墙同步失败")
+        elif sync.get("pending"):
+            parts.append("防火墙同步中")
+        if self.manager.last_error and cfg["auto"].get("enabled"):
+            parts.append("安全日志读取异常")
+        if self.manager.dos_error and cfg["dos"].get("enabled"):
+            parts.append("DoS 监视异常")
+        checked = self.manager.last_success or self.manager.last_check
+        if checked:
+            parts.append("上次检查 " + checked.strftime("%H:%M:%S"))
         if not core.is_admin():
             parts.append("权限不足")
+        if self._settings_error:
+            parts.append("设置未保存")
         self.status_label.setText(" · ".join(parts))
         color = "#39b54a"
-        if not core.is_admin():
+        if not core.is_admin() or sync.get("pending"):
             color = "#e0a03a"
-        elif not cfg["auto"].get("enabled"):
+        if sync.get("failed") or self.manager.last_error or self.manager.dos_error:
+            color = "#d9534f"
+        if not cfg["auto"].get("enabled") and not sync.get("pending"):
             color = "#9aa3ae"
         self.dot.setStyleSheet("background-color:%s;border-radius:5px;" % color)
         if self.tray is not None:
             tip = "%s v%s · 已封锁 %d 个地址" % (version.APP_NAME, version.APP_VERSION, len(cfg["block"]))
+            if sync.get("failed"):
+                tip += " · 防火墙同步失败"
+            elif sync.get("pending"):
+                tip += " · 防火墙同步中"
             if not core.is_admin():
                 tip += " · 权限不足"
             self.tray.setToolTip(tip)
@@ -715,9 +797,12 @@ class App(QMainWindow):
             threshold = self._read_int(self.edit_threshold, "并发连接阈值", 1, 100000)
             dos_minutes = self._read_int(self.edit_dos_minutes, "临时封锁分钟", 1, 1440)
         except ValueError as exc:
+            self._settings_error = str(exc)
+            self.update_status()
             if not quiet:
                 QMessageBox.warning(self, "设置有误", str(exc))
             return False
+        self._settings_error = ""
 
         new_auto = {
             "enabled": self.chk_auto.isChecked(),
@@ -757,9 +842,38 @@ class App(QMainWindow):
         return True
 
     def apply_autostart(self, enable: bool):
-        ok, msg = core.set_autostart(enable)
-        if not ok:
-            self.append_log("[警告] 设置开机自启动失败：%s" % msg)
+        if self._autostart_busy:
+            return
+        self._autostart_busy = True
+        self.chk_autostart.setEnabled(False)
+
+        def work():
+            try:
+                ok, msg = core.set_autostart(enable)
+            except Exception as exc:
+                ok, msg = False, str(exc)
+            self.bridge.autostart.emit((enable, ok, msg))
+
+        threading.Thread(target=work, daemon=True, name="AutostartSetting").start()
+
+    def autostart_result(self, payload):
+        enable, ok, msg = payload
+        self._autostart_busy = False
+        self.chk_autostart.setEnabled(True)
+        if ok:
+            self.append_log("[信息] 开机自启动已%s" % ("启用" if enable else "停用"))
+            return
+        # 系统任务设置失败时回滚配置和勾选状态，避免“显示启用、实际未启用”。
+        with self.store.lock:
+            self.store.data["autostart"] = not enable
+            self.store.save()
+        self._loading = True
+        try:
+            self.chk_autostart.setChecked(not enable)
+        finally:
+            self._loading = False
+        self.append_log("[警告] 设置开机自启动失败：%s" % msg)
+        if not self._closing:
             QMessageBox.warning(self, "开机自启动",
                                 "设置失败，请确认以管理员身份运行。\n%s" % msg)
 
@@ -767,9 +881,11 @@ class App(QMainWindow):
         self.store.reload()
         self.load_vars()
         self.sync_states()
+        self.manager.request_sync()
+        self.manager.watcher.wake.set()
         if self.list_window is not None:
             self.list_window.refresh()
-        self.append_log("已重新载入配置")
+        self.append_log("已重新载入配置，正在重新校准防火墙")
 
     def check_now(self):
         self.manager.watcher.wake.set()
@@ -809,14 +925,13 @@ class App(QMainWindow):
 
     # ------------------------------------------------------------ 名单接口
     def list_rows(self, kind):
-        cfg = self.store.cfg
         rows = []
         if kind == "allow":
-            for item in cfg["allow"]:
+            for item in self.store.entries("allow"):
                 rows.append({"addr": item.get("addr", ""), "note": item.get("note", ""),
                              "added": item.get("added", "")})
         else:
-            for item in cfg["block"]:
+            for item in self.store.entries("block"):
                 expires = item.get("expires")
                 if expires:
                     text = str(expires).replace("T", " ")[:19]
@@ -830,9 +945,18 @@ class App(QMainWindow):
         return rows
 
     def submit_new_entry(self, kind, addr, note, minutes):
+        try:
+            addr = core.normalize_addr(addr)
+        except core.AddrError as exc:
+            return False, str(exc)
         if kind == "allow":
             if self.store.find_entry("allow", addr):
                 return False, "该地址已在允许名单中"
+            conflicts = [x for x in self.store.cfg["block"]
+                         if x.get("addr") != addr and core.addr_overlap(x.get("addr", ""), addr)]
+            if conflicts:
+                return False, ("该地址与现有封锁条目 %s 重叠；为避免白名单看似生效却仍被封锁，"
+                               "请先删除或调整对应封锁条目" % conflicts[0].get("addr"))
             if self.store.find_entry("block", addr):
                 ok, msg = self.manager.unblock(addr)
                 if not ok:
@@ -840,8 +964,16 @@ class App(QMainWindow):
             self.store.add_entry("allow", {"addr": addr, "note": note,
                                            "added": core.now_str("%Y-%m-%d %H:%M")})
             self.append_log("[允许] %s 已加入允许名单" % addr)
+            self.manager.notify_change()
             return True, ""
-        expires = datetime.now() + timedelta(minutes=minutes) if minutes else None
+        if minutes is not None:
+            try:
+                minutes = int(minutes)
+                if minutes <= 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                return False, "非永久封锁必须填写大于 0 的时长"
+        expires = datetime.now() + timedelta(minutes=minutes) if minutes is not None else None
         created, msg = self.manager.block(addr, note=note, source="手动", expires=expires)
         if not created and "已在封锁名单" not in msg:
             return False, msg
@@ -851,6 +983,7 @@ class App(QMainWindow):
         if kind == "allow":
             self.store.remove_entry("allow", addr)
             self.append_log("[允许] %s 已从允许名单移除" % addr)
+            self.manager.notify_change()
         else:
             ok, msg = self.manager.unblock(addr)
             if not ok:
@@ -860,42 +993,74 @@ class App(QMainWindow):
 
     def export_list(self, kind, path):
         rows = self.list_rows(kind)
+
+        def safe_cell(value):
+            text = str(value or "")
+            return "'" + text if text.startswith(("=", "+", "-", "@")) else text
+
         try:
             with open(path, "w", newline="", encoding="utf-8-sig") as fh:
                 writer = csv.writer(fh)
                 if kind == "allow":
                     writer.writerow(["IP 地址", "备注", "添加时间"])
                     for row in rows:
-                        writer.writerow([row["addr"], row["note"], row["added"]])
+                        writer.writerow([row["addr"], safe_cell(row["note"]), row["added"]])
                 else:
                     writer.writerow(["IP 地址", "备注", "封锁时间", "到期时间", "来源"])
                     for row in rows:
-                        writer.writerow([row["addr"], row["note"], row.get("added", ""),
-                                         row["expires"], row["source"]])
+                        writer.writerow([row["addr"], safe_cell(row["note"]), row.get("added", ""),
+                                         row["expires"], safe_cell(row["source"])])
             return True, ""
         except Exception as exc:
             return False, str(exc)
 
     def import_entries(self, kind, lines):
-        added = failed = 0
+        parsed, failed = [], 0
         for raw in lines:
             line = raw.strip()
             if not line or line.startswith("#"):
                 continue
             parts = [p.strip() for p in line.replace("\t", ",").split(",")]
-            addr = parts[0]
-            note = parts[1] if len(parts) > 1 else ""
             try:
-                addr = core.normalize_addr(addr)
+                addr = core.normalize_addr(parts[0])
             except core.AddrError:
                 failed += 1
                 continue
-            ok, _ = self.submit_new_entry(kind, addr, note, None)
-            if ok:
-                added += 1
-            else:
+            parsed.append({"addr": addr, "note": parts[1] if len(parts) > 1 else ""})
+        if kind == "block":
+            entries = [{"addr": x["addr"], "note": x["note"], "source": "手动", "expires": None}
+                       for x in parsed]
+            added, skipped = self.manager.block_many(entries)
+            return len(added), failed + len(skipped)
+
+        cfg = self.store.cfg
+        allow_existing = {x.get("addr") for x in cfg["allow"]}
+        block_entries = cfg["block"]
+        candidates, seen = [], set()
+        for item in parsed:
+            addr = item["addr"]
+            if addr in allow_existing or addr in seen:
                 failed += 1
-        return added, failed
+                continue
+            conflicts = [x for x in block_entries
+                         if x.get("addr") != addr and core.addr_overlap(x.get("addr", ""), addr)]
+            if conflicts:
+                failed += 1
+                continue
+            exact = self.store.find_entry("block", addr)
+            if exact:
+                ok, _msg = self.manager.unblock(addr, silent=True, notify=False)
+                if not ok:
+                    failed += 1
+                    continue
+            seen.add(addr)
+            item["added"] = core.now_str("%Y-%m-%d %H:%M")
+            candidates.append(item)
+        added = self.store.add_entries("allow", candidates)
+        if added:
+            self.append_log("[允许] 批量导入 %d 个允许地址" % len(added))
+        self.manager.notify_change()
+        return len(added), failed
 
     # ------------------------------------------------------------ 退出
     def closeEvent(self, event):
@@ -911,11 +1076,14 @@ class App(QMainWindow):
                     "双击托盘图标可重新打开，右键菜单里可以退出。",
                     QSystemTrayIcon.Information, 6000)
             return
+        self._closing = True
         try:
             self.store.save()
         except Exception:
             pass
-        self.manager.stop()
+        self.manager.stop(flush_timeout=10)
+        self._log_queue.put(None)
+        self._log_thread.join(timeout=2)
         if self.list_window is not None:
             self.list_window.close()
         if self.tray is not None:

@@ -13,12 +13,15 @@
 2. 推送到 `dev`，GitHub Actions 自动运行 `CI`：
    - Windows + PyQt5 环境；
    - 安装 `requirements.txt`；
-   - 执行 `tools/functional_test.py`，全部 PASS 才算通过。
+   - 执行 `tools/ci_runner.py`（功能与回归）和 `tools/performance_test.py`（批量性能、长期状态、日志轮转），全部 PASS 才算通过。
 3. 本地至少再跑一遍：
 
    ```powershell
-   python tools\functional_test.py
+   python tools\ci_runner.py
+   python tools\performance_test.py
    ```
+
+   功能测试默认使用临时配置和模拟防火墙，不应改写本机真实规则。只有专门的人工集成测试才允许接触真实防火墙。
 
 4. CI 通过且本地冒烟无问题后，从 `dev` 向 `main` 开 Pull Request。
 5. PR 的 CI 也必须通过，才允许合并到 `main`。
@@ -31,11 +34,13 @@
 - [ ] 设置项改动后立即保存，不需要“应用”按钮；
 - [ ] 自动封锁按“封锁时长（天）”生成到期时间，旧配置能正确迁移；
 - [ ] 手动封锁默认永久，取消永久后能按天封锁；
-- [ ] 允许名单、封锁名单、搜索、CSV 导出正常；
+- [ ] 允许名单、封锁名单、搜索、CSV 导出正常，白名单与网段/范围封锁的冲突有明确提示；
+- [ ] 防火墙异步失败可重试并显示状态，退出前最后一批变更已等待同步；
+- [ ] 批量导入和批量封锁只进行一次配置保存、一次防火墙同步和一次界面通知；
 - [ ] 托盘、关于窗口、版本号显示正常；
 - [ ] 配置损坏回退、旧防火墙规则认领正常；
 - [ ] 防火墙规则固定为 2 条，新增/解封只改作用域，旧单 IP 规则完成清理；
-- [ ] `tools/functional_test.py` 全部 PASS。
+- [ ] `tools/ci_runner.py` 与 `tools/performance_test.py` 全部 PASS。
 
 任何一项不通过，都留在 `dev` 修，不合并到 `main`。
 
@@ -43,12 +48,14 @@
 
 - `main` 合并后，`Release` 工作流自动执行：
   1. 再跑一遍完整测试（不通过不构建）；
-  2. 用 PyInstaller 构建单文件 `IPAutoBlock.exe`；
-  3. 上传构建产物；
-  4. 以 `version.py` 的版本号创建 GitHub Release，例如 `v1.1.1`；
-  5. 把 `IPAutoBlock-v1.1.1.exe` 挂到 Release，并写入 SHA256。
+  2. 检查 `version.py` 对应的 Release 标签尚不存在，防止忘记升版本时覆盖旧产物；
+  3. 用 PyInstaller 构建单文件 `IPAutoBlock.exe`；
+  4. 上传构建产物；
+  5. 以 `version.py` 的版本号创建 GitHub Release，例如 `v1.2.0`；
+  6. 把 `IPAutoBlock-v1.2.0.exe` 挂到 Release，并写入源码提交 SHA 和文件 SHA256。
 - 版本号只有一个来源：`version.py` 的 `APP_VERSION`。改版本只改这一处。
-- 已经存在的同版本 Release 会覆盖 exe 资产并更新说明，不会重复创建。
+- 同版本 Release 已存在时发布流程必须失败，不覆盖已经公开的二进制文件；修复后必须提升版本号。
+- 仓库设置中应给 `main` 配置分支保护：禁止直接推送、必须通过 PR、必须通过 CI 后才能合并。
 
 ## 紧急修复
 

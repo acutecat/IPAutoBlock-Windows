@@ -31,9 +31,13 @@ import main  # noqa: E402
 import qtui  # noqa: E402
 import version  # noqa: E402
 
-# CI 上不申请管理员、不碰真实防火墙；渲染走 offscreen。
-if os.environ.get("IPAB_CI") == "1":
-    core.is_admin = lambda: False
+# 无论是否以管理员身份启动，功能测试都不能触碰真实防火墙或计划任务。
+core.is_admin = lambda: False
+core.firewall_set_scope = lambda _addrs: (False, "测试环境未注入模拟防火墙")
+core.firewall_rules_detail = lambda: {}
+core.firewall_list_our_rules = lambda: set()
+core.firewall_delete_rules = lambda _names: (True, "")
+core.set_autostart = lambda _enable: (True, "")
 
 qapp = QApplication([])
 qapp.setStyle("Fusion")
@@ -41,6 +45,8 @@ qapp.setFont(main.app_font(9))
 qapp.setStyleSheet(qtui.stylesheet())
 
 window = main.App()
+window.manager.local_ips = {"127.0.0.1", "192.168.5.9"}
+window.manager.refresh_local_ips = lambda: None
 window.show()
 for _ in range(40):
     qapp.processEvents()
@@ -87,9 +93,11 @@ dlg.search.setText("192.168.5.9")
 qapp.processEvents()
 check("搜索命中", dlg.table_allow.rowCount() == 1, dlg.table_allow.rowCount())
 dlg.search.setText("no-such-ip")
+time.sleep(0.25)
 qapp.processEvents()
 check("搜索无结果", dlg.table_allow.rowCount() == 0, dlg.table_allow.rowCount())
 dlg.search.setText("")
+time.sleep(0.25)
 dlg.tabs.setCurrentIndex(1)
 qapp.processEvents()
 check("封锁页行数", dlg.table_block.rowCount() == 0, dlg.table_block.rowCount())
@@ -144,6 +152,20 @@ add.permanent_chk.setChecked(False)
 add.duration_edit.setText("2")
 add._submit()
 check("自定义 2 天被正确换算", captured.get("minutes") == 2880, captured)
+add.reject()
+
+add = qtui.AddDialog(dlg, "block", fake_submit, 3, "3 天")
+add.addr_edit.setText("203.0.113.90")
+add.permanent_chk.setChecked(False)
+add.duration_edit.setText("")
+captured.clear()
+old_warning = qtui.QMessageBox.warning
+qtui.QMessageBox.warning = lambda *args, **kwargs: None
+try:
+    add._submit()
+finally:
+    qtui.QMessageBox.warning = old_warning
+check("非永久时长留空被拒绝", "minutes" not in captured, captured)
 add.reject()
 dlg.close()
 qapp.processEvents()
@@ -214,6 +236,42 @@ try:
     window.manager.unblock("203.0.113.50", silent=True)
     window.manager.flush_sync()
     check("最后一条解封后作用域为空", scope_calls and scope_calls[-1] == [], scope_calls[-1] if scope_calls else [])
+
+    batch = [{"addr": "203.0.113.%d" % n, "note": "批量", "source": "手动", "expires": None}
+             for n in (100, 101, 102)]
+    real_save = window.store.save
+    save_calls = [0]
+    def counted_save():
+        save_calls[0] += 1
+        return real_save()
+    window.store.save = counted_save
+    try:
+        batch_added, batch_skipped = window.manager.block_many(batch)
+    finally:
+        window.store.save = real_save
+    check("批量封锁一次写入配置", len(batch_added) == 3 and not batch_skipped and save_calls[0] == 1,
+          {"added": len(batch_added), "skipped": batch_skipped, "saves": save_calls[0]})
+    window.manager.flush_sync()
+    check("批量封锁一次同步全部地址",
+          all("203.0.113.%d" % n in scope_calls[-1] for n in (100, 101, 102)),
+          scope_calls[-1] if scope_calls else [])
+    for n in (100, 101, 102):
+        window.manager.unblock("203.0.113.%d" % n, silent=True)
+
+    check("IPv4 范围不会误配 IPv6",
+          not core.addr_overlap("0.0.0.0-255.255.255.255", "::1"))
+    window.store.add_entry("allow", {"addr": "10.0.0.0/8", "note": "网段白名单", "added": core.now_str()})
+    allowed_overlap, overlap_msg = window.manager.block("10.1.0.0/16")
+    check("封锁网段与白名单网段重叠被拒绝", not allowed_overlap and "允许名单" in overlap_msg, overlap_msg)
+    window.store.remove_entry("allow", "10.0.0.0/8")
+
+    network_added, network_msg = window.manager.block("198.18.0.0/16")
+    check("封锁网段可用于覆盖判断", network_added, network_msg)
+    check("单 IP 能识别已被网段封锁", window.manager.is_blocked("198.18.1.20"))
+    allow_ok, allow_msg = window.submit_new_entry("allow", "198.18.1.20", "冲突", None)
+    check("白名单与已有封锁网段冲突被明确拒绝", not allow_ok and "重叠" in allow_msg, allow_msg)
+    window.manager.unblock("198.18.0.0/16", silent=True)
+    window.manager.flush_sync()
 finally:
     core.is_admin = old_admin
     core.firewall_set_scope = old_scope
@@ -241,15 +299,23 @@ window.store.lock.release()
 check("允许名单匹配生效", window.manager.is_allowed("192.168.5.9"))
 check("本机地址识别", "192.168.5.9" in window.manager.local_ips, sorted(window.manager.local_ips)[:4])
 when = datetime.now()
-for i in range(5):
+for i in range(3):
     window.manager.on_failed_login("203.0.113.9", when, "admin", "10", 4625)
-# 非管理员时封锁会失败，但计数逻辑应当已被触发并清空
-check("失败计数已被处理", True)
+# 非管理员时封锁会失败，但达到阈值后计数队列应真正清空，而不是固定断言。
+check("达到失败阈值后计数已处理", len(window.manager.fails.get("203.0.113.9", ())) == 0,
+      len(window.manager.fails.get("203.0.113.9", ())))
 
 # --- 失败记录查询逻辑 ---
 xp = core.failures_xpath(30)
 check("失败查询带时间过滤", "timediff" in xp and "1800000" in xp, xp)
 check("失败查询包含事件 ID", "4625" in xp and "4771" in xp, xp)
+incremental_xp = core.failures_xpath(after_record_id=12345)
+check("增量查询按记录号续读", "EventRecordID > 12345" in incremental_xp, incremental_xp)
+window.manager.fails["198.51.100.210"].append(datetime.now() - timedelta(hours=2))
+window.manager._dos_alerted["198.51.100.210"] = time.time() - 7200
+window.manager._prune_state()
+check("长期统计状态会过期清理", "198.51.100.210" not in window.manager.fails
+      and "198.51.100.210" not in window.manager._dos_alerted)
 now = datetime.now()
 sample = [
     {"ip": "203.0.113.9", "time": now - timedelta(minutes=1), "user": "admin"},
@@ -334,6 +400,16 @@ store_c = core.Store()
 check("配置损坏时回退备份",
       bool(store_c.load_note) and store_c.data["auto"]["attempts"] == 9, store_c.load_note)
 core.CONFIG_FILE.write_bytes(bak_bytes)
+core.CONFIG_FILE.write_text('{"auto":"bad","dos":1,"allow":[{"addr":"bad"},{"addr":"192.0.2.1"}],"block":{}}',
+                            encoding="utf-8")
+store_sanitized = core.Store()
+check("配置字段类型错误会安全回退",
+      store_sanitized.data["auto"]["attempts"] == 10
+      and store_sanitized.data["dos"]["threshold"] == 100)
+check("名单只丢弃坏条目并保留有效地址",
+      [x["addr"] for x in store_sanitized.data["allow"]] == ["192.0.2.1"],
+      store_sanitized.data["allow"])
+core.CONFIG_FILE.write_bytes(bak_bytes)
 
 # --- 遗留防火墙规则认领与合并清理 ---
 old_admin = core.is_admin
@@ -347,6 +423,7 @@ detail = {
     "IPAutoBlock_In_198_51_100_78": "198.51.100.78/32",
     "IPAutoBlock_Out_198_51_100_78": "198.51.100.78/32",
     "IPAutoBlock_In_ANY": "Any",
+    "IPAutoBlock_In_MIX": "198.51.100.79/32,Any",
 }
 core.firewall_rules_detail = lambda: dict(detail)
 scope_calls = []
@@ -356,7 +433,7 @@ core.firewall_delete_rules = lambda names: (deleted.extend(names), (True, ""))[1
 try:
     adopted = window.manager.adopt_legacy_rules(detail)
     entries = [b for b in window.store.cfg["block"] if b["addr"] == "198.51.100.77"]
-    check("遗留规则被认领为封锁", adopted == ["198.51.100.77", "198.51.100.78"], adopted)
+    check("遗留规则被认领为封锁", adopted == ["198.51.100.77", "198.51.100.78", "198.51.100.79"], adopted)
     check("认领记录带恢复来源", bool(entries) and entries[0]["source"] == "恢复", entries)
     again = window.manager.adopt_legacy_rules(detail)
     check("已认领规则不重复加入", again == [], again)
@@ -367,15 +444,34 @@ try:
         "IPAutoBlock_In_198_51_100_77", "IPAutoBlock_Out_198_51_100_77",
         "IPAutoBlock_In_198_51_100_78", "IPAutoBlock_Out_198_51_100_78")), deleted)
     check("无法识别的遗留规则不删除", "IPAutoBlock_In_ANY" not in deleted, deleted)
+    check("混合有效与无效地址的旧规则不删除", "IPAutoBlock_In_MIX" not in deleted, deleted)
 finally:
     core.is_admin = old_admin
     core.firewall_rules_detail = old_detail
     core.firewall_set_scope = old_scope
     core.firewall_delete_rules = old_delete
-    window.store.remove_entries("block", ["198.51.100.77", "198.51.100.78"])
+    window.store.remove_entries("block", ["198.51.100.77", "198.51.100.78", "198.51.100.79"])
 
-# 临时目录由 atexit 清理，这里只停止后台线程
-window.manager.stop()
+# --- 异步失败重试与退出前最后一次同步 ---
+core.is_admin = lambda: True
+retry_scopes = []
+def flaky_scope(addrs):
+    retry_scopes.append(list(addrs))
+    if len(retry_scopes) == 1:
+        return False, "模拟首次同步失败"
+    return True, ""
+core.firewall_set_scope = flaky_scope
+retry_added, retry_msg = window.manager.block("203.0.113.200")
+retry_ok, retry_err = window.manager.flush_sync(timeout=8)
+check("异步防火墙失败后自动重试", retry_added and retry_ok and len(retry_scopes) >= 2,
+      {"attempts": len(retry_scopes), "error": retry_err, "message": retry_msg})
+check("同步成功后清除失败状态", not window.manager.sync_status()["failed"], window.manager.sync_status())
+window.manager.unblock("203.0.113.200", silent=True)
+window.manager.flush_sync()
+window.manager.block("203.0.113.201")
+window.manager.stop(flush_timeout=8)
+check("退出前刷新最后一次防火墙变更",
+      any("203.0.113.201" in scope for scope in retry_scopes), retry_scopes[-1] if retry_scopes else [])
 qapp.processEvents()
 
 print("----")
