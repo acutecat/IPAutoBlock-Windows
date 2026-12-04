@@ -1,4 +1,4 @@
-# 一键打包 IPAutoBlock.exe
+﻿# 一键打包 IPAutoBlock.exe
 # 用法：右键「使用 PowerShell 运行」，或在已安装 PyQt5/PyInstaller 的环境中执行
 
 $ErrorActionPreference = "Stop"
@@ -7,7 +7,11 @@ Set-Location $root
 
 # Qt 5.15（PyQt5）构建：支持 Windows 10 / Server 2016 及以上，
 # 不再依赖 Windows 10 才有的系统 ICU（Qt 6 在 Server 2016 上会报 QtCore DLL 加载失败）。
-$python = "C:\Users\WorkStation\ipab-qt5\Scripts\python.exe"
+# 打包用的 Python 解释器优先级：环境变量 IPAB_PYTHON > 本机常用路径 > PATH 里的 python。
+$python = $env:IPAB_PYTHON
+if (-not $python) {
+    $python = "C:\Users\WorkStation\ipab-qt5\Scripts\python.exe"
+}
 if (-not (Test-Path $python)) {
     Write-Host "未找到打包环境 $python，改用当前 python。"
     $python = "python"
@@ -25,6 +29,8 @@ $version = (& $python -c "import version; print(version.APP_VERSION)").Trim()
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "version.py 中的 APP_VERSION 必须是 x.y.z，当前：$version" }
 $parts = $version.Split('.')
 $quad = "$($parts[0]), $($parts[1]), $($parts[2]), 0"
+$year = (Get-Date).Year
+$copyright = "Copyright © 2025-$year GK.2"
 $versionInfo = @"
 VSVersionInfo(
   ffi=FixedFileInfo(
@@ -44,7 +50,7 @@ VSVersionInfo(
         StringStruct('FileDescription', 'IP 自动封锁工具'),
         StringStruct('FileVersion', '$version'),
         StringStruct('InternalName', 'IPAutoBlock'),
-        StringStruct('LegalCopyright', 'Copyright © 2025-2026 GK.2'),
+        StringStruct('LegalCopyright', '$copyright'),
         StringStruct('OriginalFilename', 'IPAutoBlock.exe'),
         StringStruct('ProductName', 'IP 自动封锁工具'),
         StringStruct('ProductVersion', '$version'),
