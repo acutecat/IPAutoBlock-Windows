@@ -36,9 +36,13 @@ class App(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("%s v%s" % (version.APP_NAME, version.APP_VERSION))
-        self.resize(1040, 900)
-        self.setMinimumSize(940, 680)
+        # 初始尺寸要适配小屏 / 远程桌面（例如 1280x720 工作区只有 672 高），
+        # 否则底部的状态栏和按钮会跑到屏幕外面。
         screen = QApplication.primaryScreen().availableGeometry()
+        self.setMinimumSize(900, 600)
+        width = min(1040, max(900, screen.width() - 40))
+        height = min(900, max(600, screen.height() - 40))
+        self.resize(width, height)
         self.move(screen.center().x() - self.width() // 2,
                   max(screen.top(), screen.center().y() - self.height() // 2))
         self.setFont(app_font(9))
@@ -73,6 +77,7 @@ class App(QMainWindow):
         self.tray = None
         self._tray_tip_shown = False
         self._last_block_notify = 0.0
+        self._last_sync_warn = 0.0
         self._log_queue = queue.Queue()
         self._log_thread = threading.Thread(target=self._log_writer, daemon=True,
                                             name="UiLogWriter")
@@ -204,8 +209,8 @@ class App(QMainWindow):
         grid.setHorizontalSpacing(16)
         grid.setVerticalSpacing(8)
         grid.setColumnMinimumWidth(0, 110)
-        self.edit_attempts = self._num_edit(grid, 0, "尝试登录次数", 1, 100000)
-        self.edit_minutes = self._num_edit(grid, 1, "几分钟内", 1, 1440)
+        self.edit_attempts = self._num_edit(grid, 0, "尝试登录次数", *core.LIMITS["attempts"])
+        self.edit_minutes = self._num_edit(grid, 1, "几分钟内", *core.LIMITS["minutes"])
         grid.setColumnStretch(2, 1)
         indent_layout.addLayout(grid)
         indent_layout.addSpacing(12)
@@ -227,7 +232,8 @@ class App(QMainWindow):
         grid2.setColumnMinimumWidth(0, 110)
         grid2.addWidget(QLabel("封锁时长（天）"), 0, 0, Qt.AlignLeft)
         self.edit_expiry_value = QLineEdit()
-        self.edit_expiry_value.setValidator(QIntValidator(1, 3650, self))
+        self.edit_expiry_value.setValidator(
+            QIntValidator(core.LIMITS["days"][0], core.LIMITS["days"][1], self))
         self.edit_expiry_value.setFixedHeight(34)
         grid2.addWidget(self.edit_expiry_value, 0, 1)
         grid2.setColumnStretch(2, 1)
@@ -293,8 +299,8 @@ class App(QMainWindow):
         grid.setHorizontalSpacing(16)
         grid.setVerticalSpacing(8)
         grid.setColumnMinimumWidth(0, 110)
-        self.edit_threshold = self._num_edit(grid, 0, "并发连接阈值", 1, 100000)
-        self.edit_dos_minutes = self._num_edit(grid, 1, "临时封锁分钟", 1, 1440)
+        self.edit_threshold = self._num_edit(grid, 0, "并发连接阈值", *core.LIMITS["threshold"])
+        self.edit_dos_minutes = self._num_edit(grid, 1, "临时封锁分钟", *core.LIMITS["block_minutes"])
         grid.setColumnStretch(2, 1)
         indent_layout.addLayout(grid)
         body.addWidget(indent)
@@ -701,8 +707,24 @@ class App(QMainWindow):
         if core.is_admin():
             self.append_log("已获得管理员权限，防火墙控制可用")
             QTimer.singleShot(900, self.refresh_failures)
+            if self.chk_autostart.isChecked():
+                threading.Thread(target=self._refresh_autostart_target,
+                                 daemon=True, name="AutostartRefresh").start()
         else:
             self.append_log("未获得管理员权限，仅可查看，无法封锁 IP")
+
+    def _refresh_autostart_target(self):
+        """安装包换版本后，自启动任务仍指向旧文件；启动时静默修正。"""
+        try:
+            if not core.autostart_needs_refresh():
+                return
+            ok, msg = core.set_autostart(True)
+            if ok:
+                self.bridge.log.emit("[信息] 开机自启动已指向当前版本的程序")
+            else:
+                self.bridge.log.emit("[警告] 已启用开机自启动，但更新计划任务失败：%s" % msg)
+        except Exception as exc:                                # pragma: no cover
+            self.bridge.log.emit("[警告] 检查开机自启动失败：%s" % exc)
 
     def append_log(self, message: str):
         text = "%s  %s" % (core.now_str("%H:%M:%S"), message)
@@ -736,19 +758,23 @@ class App(QMainWindow):
             self.list_window.refresh()
 
     def update_status(self):
-        cfg = self.store.cfg
+        # 只取数量，不深拷贝整份配置（几千条名单时每秒一次会很浪费）。
+        cfg = self.store.section("auto")
+        dos_cfg = self.store.section("dos")
+        block_count = self.store.count("block")
         sync = self.manager.sync_status()
-        parts = ["自动封锁" + ("运行中" if cfg["auto"].get("enabled") else "已停用")]
-        if cfg["dos"].get("enabled"):
+        parts = ["自动封锁" + ("运行中" if cfg.get("enabled") else "已停用")]
+        if dos_cfg.get("enabled"):
             parts.append("DoS 保护运行中")
-        parts.append("已封锁 %d 个地址" % len(cfg["block"]))
+        parts.append("已封锁 %d 个地址" % block_count)
         if sync.get("failed"):
             parts.append("防火墙同步失败")
+            self.warn_sync_failure(sync.get("error") or "")
         elif sync.get("pending"):
             parts.append("防火墙同步中")
-        if self.manager.last_error and cfg["auto"].get("enabled"):
+        if self.manager.last_error and cfg.get("enabled"):
             parts.append("安全日志读取异常")
-        if self.manager.dos_error and cfg["dos"].get("enabled"):
+        if self.manager.dos_error and dos_cfg.get("enabled"):
             parts.append("DoS 监视异常")
         checked = self.manager.last_success or self.manager.last_check
         if checked:
@@ -763,11 +789,12 @@ class App(QMainWindow):
             color = "#e0a03a"
         if sync.get("failed") or self.manager.last_error or self.manager.dos_error:
             color = "#d9534f"
-        if not cfg["auto"].get("enabled") and not sync.get("pending"):
+        if not cfg.get("enabled") and not sync.get("pending"):
             color = "#9aa3ae"
         self.dot.setStyleSheet("background-color:%s;border-radius:5px;" % color)
         if self.tray is not None:
-            tip = "%s v%s · 已封锁 %d 个地址" % (version.APP_NAME, version.APP_VERSION, len(cfg["block"]))
+            tip = "%s v%s · 已封锁 %d 个地址" % (
+                version.APP_NAME, version.APP_VERSION, block_count)
             if sync.get("failed"):
                 tip += " · 防火墙同步失败"
             elif sync.get("pending"):
@@ -775,6 +802,19 @@ class App(QMainWindow):
             if not core.is_admin():
                 tip += " · 权限不足"
             self.tray.setToolTip(tip)
+
+    def warn_sync_failure(self, detail: str):
+        """防火墙同步持续失败时弹一次托盘提醒，避免只有状态栏一行小字。"""
+        if self.tray is None or self._closing:
+            return
+        now = time.time()
+        if now - self._last_sync_warn < 600:
+            return
+        self._last_sync_warn = now
+        text = "防火墙规则写入失败，正在自动重试。"
+        if detail:
+            text += "\n" + str(detail)[:160]
+        self.tray.showMessage("IP 自动封锁", text, QSystemTrayIcon.Warning, 6000)
 
     # ------------------------------------------------------------ 操作
     def _read_int(self, edit: QLineEdit, label: str, low: int, high: int) -> int:
@@ -786,16 +826,16 @@ class App(QMainWindow):
             raise ValueError("%s 请输入 %d-%d 之间的整数" % (label, low, high))
         return value
 
-    def apply_settings(self):
-        self.save_settings(quiet=False)
-
     def save_settings(self, quiet: bool) -> bool:
         try:
-            attempts = self._read_int(self.edit_attempts, "尝试登录次数", 1, 100000)
-            minutes = self._read_int(self.edit_minutes, "几分钟内", 1, 1440)
-            expiry_days = self._read_int(self.edit_expiry_value, "封锁时长（天）", 1, 3650)
-            threshold = self._read_int(self.edit_threshold, "并发连接阈值", 1, 100000)
-            dos_minutes = self._read_int(self.edit_dos_minutes, "临时封锁分钟", 1, 1440)
+            attempts = self._read_int(self.edit_attempts, "尝试登录次数", *core.LIMITS["attempts"])
+            minutes = self._read_int(self.edit_minutes, "几分钟内", *core.LIMITS["minutes"])
+            expiry_days = self._read_int(self.edit_expiry_value, "封锁时长（天）",
+                                         *core.LIMITS["days"])
+            threshold = self._read_int(self.edit_threshold, "并发连接阈值",
+                                       *core.LIMITS["threshold"])
+            dos_minutes = self._read_int(self.edit_dos_minutes, "临时封锁分钟",
+                                         *core.LIMITS["block_minutes"])
         except ValueError as exc:
             self._settings_error = str(exc)
             self.update_status()
@@ -944,6 +984,23 @@ class App(QMainWindow):
                              "source": item.get("source", "手动")})
         return rows
 
+    def dangerous_block_reason(self, addr: str) -> str:
+        """封锁本机地址或整个地址空间会直接切断自己，返回提示文案。"""
+        if core.is_full_range(addr):
+            return "该条目覆盖全部地址"
+        local = core.addr_hits_any(addr, self.manager.local_ips)
+        if local:
+            return "该条目包含本机地址 %s" % local
+        return ""
+
+    def confirm_dangerous_block(self, addr: str, reason: str) -> bool:
+        answer = QMessageBox.question(
+            self, "确认封锁",
+            "即将封锁 %s。\n%s，可能导致本机服务或远程桌面连接中断。\n确定继续吗？"
+            % (addr, reason),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        return answer == QMessageBox.Yes
+
     def submit_new_entry(self, kind, addr, note, minutes):
         try:
             addr = core.normalize_addr(addr)
@@ -973,6 +1030,12 @@ class App(QMainWindow):
                     raise ValueError
             except (TypeError, ValueError):
                 return False, "非永久封锁必须填写大于 0 的时长"
+        # 先做"必然失败"的判断，避免为一个注定被拒绝的地址弹危险确认框。
+        if self.manager.is_allowed(addr):
+            return False, "该地址在允许名单中，请先从允许名单移除后再封锁"
+        danger = self.dangerous_block_reason(addr)
+        if danger and not self.confirm_dangerous_block(addr, danger):
+            return False, "已取消封锁"
         expires = datetime.now() + timedelta(minutes=minutes) if minutes is not None else None
         created, msg = self.manager.block(addr, note=note, source="手动", expires=expires)
         if not created and "已在封锁名单" not in msg:
@@ -1028,10 +1091,18 @@ class App(QMainWindow):
                 continue
             parsed.append({"addr": addr, "note": parts[1] if len(parts) > 1 else ""})
         if kind == "block":
-            entries = [{"addr": x["addr"], "note": x["note"], "source": "手动", "expires": None}
-                       for x in parsed]
+            entries = []
+            unsafe = 0
+            for x in parsed:
+                if self.dangerous_block_reason(x["addr"]):
+                    unsafe += 1
+                    continue
+                entries.append({"addr": x["addr"], "note": x["note"],
+                                "source": "手动", "expires": None})
+            if unsafe:
+                self.append_log("[警告] 批量导入跳过 %d 条会切断本机/覆盖全部地址的条目" % unsafe)
             added, skipped = self.manager.block_many(entries)
-            return len(added), failed + len(skipped)
+            return len(added), failed + len(skipped) + unsafe
 
         cfg = self.store.cfg
         allow_existing = {x.get("addr") for x in cfg["allow"]}
@@ -1079,6 +1150,12 @@ class App(QMainWindow):
         self._closing = True
         try:
             self.store.save()
+        except Exception:
+            pass
+        # 退出前可能要等最后一批防火墙变更写完，先给个提示，避免看起来像卡死。
+        try:
+            self.status_label.setText("正在退出：保存配置并同步防火墙…")
+            QApplication.processEvents()
         except Exception:
             pass
         self.manager.stop(flush_timeout=10)

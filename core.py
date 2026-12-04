@@ -20,16 +20,32 @@ import sys
 import tempfile
 import threading
 import time
+from bisect import bisect_right
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 RULE_BLOCK_IN = "IPAutoBlock_Block_In"
 RULE_BLOCK_OUT = "IPAutoBlock_Block_Out"
-BLOCK_RULE_NAMES = (RULE_BLOCK_IN, RULE_BLOCK_OUT)
+BLOCK_RULE_PREFIX = "IPAutoBlock_Block_"
 LEGACY_RULE_PREFIXES = ("IPAutoBlock_In_", "IPAutoBlock_Out_")
 CREATE_NO_WINDOW = 0x08000000
 MUTEX_NAME = "Global\\IPAutoBlock.SingleInstance"
+
+# 每条规则最多承载的地址数量。Windows 防火墙对单条规则的 RemoteAddress
+# 没有公开的硬上限，但地址过多时写入会变慢甚至在部分版本上失败；
+# 按 500 条分片后，单次写入可控，且任何一片失败都只影响该片。
+SCOPE_CHUNK = 500
+
+# 设置项取值范围：配置清洗、界面校验、保存校验三处共用同一组常量，
+# 避免"配置能存、界面存不进去"或者"保存后重启被静默改值"。
+LIMITS = {
+    "attempts": (1, 100000),
+    "minutes": (1, 10080),
+    "days": (1, 3650),
+    "threshold": (10, 1000000),
+    "block_minutes": (1, 525600),
+}
 
 DEFAULT_CONFIG = {
     "auto": {"enabled": True, "attempts": 10, "minutes": 5, "expiry": True,
@@ -123,14 +139,24 @@ def now_str(fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
 
 
 def human_duration(minutes: int) -> str:
-    """把分钟数写成便于阅读的 30 分钟 / 6 小时 / 30 天。"""
+    """把分钟数写成便于阅读的 30 分钟 / 6 小时 / 1 天 2 小时。"""
     minutes = max(0, int(round(minutes)))
     if minutes < 60:
         return "%d 分钟" % minutes
-    if minutes % 1440 == 0:
-        return "%d 天" % (minutes // 1440)
-    if minutes % 60 == 0:
-        return "%d 小时" % (minutes // 60)
+    days, rest = divmod(minutes, 1440)
+    hours, mins = divmod(rest, 60)
+    if days:
+        parts = ["%d 天" % days]
+        if hours:
+            parts.append("%d 小时" % hours)
+        elif mins:
+            parts.append("%d 分钟" % mins)
+        return " ".join(parts)
+    if hours:
+        parts = ["%d 小时" % hours]
+        if mins:
+            parts.append("%d 分钟" % mins)
+        return " ".join(parts)
     return "%d 分钟" % minutes
 
 
@@ -238,6 +264,23 @@ def addr_overlap(first: str, second: str) -> bool:
     return left[1] <= right[2] and right[1] <= left[2]
 
 
+def is_full_range(addr: str) -> bool:
+    """判断条目是否覆盖整个地址空间（0.0.0.0/0 或 ::/0）。"""
+    bounds = _addr_bounds(addr)
+    if not bounds:
+        return False
+    version, start, end = bounds
+    return start == 0 and end == (2 ** (32 if version == 4 else 128) - 1)
+
+
+def addr_hits_any(addr: str, candidates) -> str:
+    """返回 candidates 中第一个与 addr 有交集的地址；没有交集时返回空字符串。"""
+    for item in candidates or ():
+        if item and addr_overlap(addr, item):
+            return str(item)
+    return ""
+
+
 # ---------------------------------------------------------------- 配置存储
 def _merge(base, patch):
     for k, v in patch.items():
@@ -269,7 +312,7 @@ def _int_value(value, default, minimum, maximum) -> int:
         return default
 
 
-def _sanitize_entries(value, kind) -> list[dict]:
+def _sanitize_entries(value, kind, warnings=None) -> list[dict]:
     result, seen = [], set()
     if not isinstance(value, list):
         return result
@@ -293,6 +336,8 @@ def _sanitize_entries(value, kind) -> list[dict]:
                     datetime.fromisoformat(expires.replace("Z", "+00:00"))
                 except ValueError:
                     expires = None
+                    if warnings is not None:
+                        warnings.append("%s 的到期时间无法解析，已按永久封锁保留" % addr)
             else:
                 expires = None
             entry["expires"] = expires
@@ -301,7 +346,7 @@ def _sanitize_entries(value, kind) -> list[dict]:
     return result
 
 
-def _sanitize_config(raw) -> dict:
+def _sanitize_config(raw, warnings=None) -> dict:
     """只接受预期字段和类型，单个坏条目不会拖垮整个程序。"""
     base = copy.deepcopy(DEFAULT_CONFIG)
     if not isinstance(raw, dict):
@@ -310,19 +355,19 @@ def _sanitize_config(raw) -> dict:
     dos = raw.get("dos") if isinstance(raw.get("dos"), dict) else {}
     base["auto"] = {
         "enabled": _bool_value(auto.get("enabled"), True),
-        "attempts": _int_value(auto.get("attempts"), 10, 1, 100000),
-        "minutes": _int_value(auto.get("minutes"), 5, 1, 10080),
+        "attempts": _int_value(auto.get("attempts"), 10, *LIMITS["attempts"]),
+        "minutes": _int_value(auto.get("minutes"), 5, *LIMITS["minutes"]),
         "expiry": _bool_value(auto.get("expiry"), True),
-        "days": _int_value(auto.get("days"), 1, 1, 3650),
+        "days": _int_value(auto.get("days"), 1, *LIMITS["days"]),
     }
     base["dos"] = {
         "enabled": _bool_value(dos.get("enabled"), False),
         "interface": str(dos.get("interface", "") or ""),
-        "threshold": _int_value(dos.get("threshold"), 100, 10, 1000000),
-        "block_minutes": _int_value(dos.get("block_minutes"), 30, 1, 525600),
+        "threshold": _int_value(dos.get("threshold"), 100, *LIMITS["threshold"]),
+        "block_minutes": _int_value(dos.get("block_minutes"), 30, *LIMITS["block_minutes"]),
     }
-    base["allow"] = _sanitize_entries(raw.get("allow"), "allow")
-    base["block"] = _sanitize_entries(raw.get("block"), "block")
+    base["allow"] = _sanitize_entries(raw.get("allow"), "allow", warnings)
+    base["block"] = _sanitize_entries(raw.get("block"), "block", warnings)
     base["autostart"] = _bool_value(raw.get("autostart"), False)
     return base
 
@@ -333,8 +378,11 @@ class Store:
         self.path = CONFIG_FILE
         self.backup_path = CONFIG_FILE.with_name("config.json.bak")
         self.load_note = ""
+        self.version = 0            # 数据变更代数，供名单索引缓存做失效判断
+        self._last_text = None      # 上一次成功加载/保存的 JSON 文本
         self.snapshot_backup()
         self.data = self._load()
+        self.version += 1
 
     # ---- 备份 ----
     def snapshot_backup(self):
@@ -361,7 +409,8 @@ class Store:
     def _load(self):
         for candidate in (self.path, self.backup_path):
             try:
-                raw = json.loads(candidate.read_text(encoding="utf-8"))
+                text = candidate.read_text(encoding="utf-8")
+                raw = json.loads(text)
                 if not isinstance(raw, dict):
                     continue
                 # 兼容只有 expiry_minutes 的旧配置。
@@ -371,9 +420,15 @@ class Store:
                     mins = _int_value(raw_auto.get("expiry_minutes"), 1440, 1, 5256000)
                     raw_auto["days"] = max(1, (mins + 1439) // 1440)
                     raw["auto"] = raw_auto
+                self._last_text = text
                 if candidate != self.path:
                     self.load_note = "主配置无法读取，已从 config.json.bak 恢复"
-                return _sanitize_config(raw)
+                warnings = []
+                data = _sanitize_config(raw, warnings)
+                if warnings:
+                    note = "；".join(warnings[:3]) + ("…" if len(warnings) > 3 else "")
+                    self.load_note = (self.load_note + "；" if self.load_note else "") + note
+                return data
             except Exception:
                 continue
         self.load_note = "配置无法读取，已使用默认设置"
@@ -396,24 +451,32 @@ class Store:
         with self.lock:
             return tuple(x.get("addr", "") for x in self.data.get(kind, []))
 
+    def count(self, kind: str) -> int:
+        with self.lock:
+            return len(self.data.get(kind, []))
+
     def save(self):
         with self.lock:
             text = json.dumps(self.data, ensure_ascii=False, indent=2)
+            # .bak 直接用上一次有效的内存快照，避免每次保存都回读并解析整份旧文件。
+            if self._last_text is not None and self.path.exists():
+                try:
+                    self.backup_path.write_text(self._last_text, encoding="utf-8")
+                except OSError:
+                    pass
             tmp = self.path.with_suffix(".tmp")
             with open(tmp, "w", encoding="utf-8") as fh:
                 fh.write(text)
                 fh.flush()
                 os.fsync(fh.fileno())
-            try:
-                json.loads(self.path.read_text(encoding="utf-8"))
-                shutil.copyfile(self.path, self.backup_path)
-            except Exception:
-                pass
             os.replace(tmp, self.path)
+            self._last_text = text
+            self.version += 1
 
     def reload(self):
         with self.lock:
             self.data = self._load()
+            self.version += 1
             return copy.deepcopy(self.data)
 
     # ---- 名单 ----
@@ -488,13 +551,24 @@ def _firewall_script(lines) -> str:
 
 
 def _run_ps_script(script: str, timeout: int = 180):
-    """把 PowerShell 写入临时 .ps1 再执行，避免地址多时命令行超长。"""
+    """把 PowerShell 写入私有临时目录再执行，避免地址多时命令行超长。
+
+    临时脚本放在程序自己的 run 目录（而不是系统 TEMP），并尽量缩短
+    "写入 → 执行 → 删除" 的窗口；脚本内容全部来自本模块生成，
+    地址经过 normalize_addr、字符串经过单引号转义，不存在注入面。
+    """
     path = None
+    run_dir = app_dir() / "run"
     try:
+        run_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile("w", suffix=".ps1", delete=False,
-                                         encoding="utf-8-sig") as fh:
+                                         encoding="utf-8-sig", dir=str(run_dir)) as fh:
             fh.write(script)
             path = fh.name
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
         rc, out = run_hidden([
             system_exe("powershell"), "-NoProfile", "-NonInteractive",
             "-ExecutionPolicy", "Bypass", "-File", path,
@@ -510,64 +584,86 @@ def _run_ps_script(script: str, timeout: int = 180):
                 pass
 
 
+def _chunk_rule_pairs(count: int):
+    """返回 count 组 (入站规则名, 出站规则名)；第 1 组沿用旧名字，便于平滑升级。"""
+    pairs = []
+    for index in range(1, count + 1):
+        if index == 1:
+            pairs.append((RULE_BLOCK_IN, RULE_BLOCK_OUT))
+        else:
+            pairs.append(("%s_%d" % (RULE_BLOCK_IN, index),
+                          "%s_%d" % (RULE_BLOCK_OUT, index)))
+    return pairs
+
+
 def firewall_remove_block_rules():
-    """删除两条合并规则；用于封锁名单为空时清空作用域。"""
-    names = ", ".join(_ps_literal(n) for n in BLOCK_RULE_NAMES)
+    """删除全部封锁规则（含分片）；用于封锁名单为空时清空作用域。"""
     script = _firewall_script([
-        "$names = @(%s)" % names,
-        "$existing = @(Get-NetFirewallRule -Name $names -ErrorAction SilentlyContinue)",
+        "$existing = @(Get-NetFirewallRule -DisplayName 'IPAutoBlock_Block_*' "
+        "-ErrorAction SilentlyContinue)",
         "if ($existing.Count -gt 0) { $existing | Remove-NetFirewallRule -ErrorAction Stop }",
-        "$left = @(Get-NetFirewallRule -Name $names -ErrorAction SilentlyContinue)",
-        "if ($left.Count -ne 0) { throw '防火墙规则删除后仍然存在' }",
+        "$left = @(Get-NetFirewallRule -DisplayName 'IPAutoBlock_Block_*' "
+        "-ErrorAction SilentlyContinue)",
+        "if ($left.Count -ne 0) { throw 'firewall rules still exist after removal' }",
     ])
-    return _run_ps_script(script, timeout=60)
+    return _run_ps_script(script, timeout=90)
 
 
 def firewall_set_scope(addrs):
-    """把封锁名单整体写进两条固定规则的作用域。
+    """把封锁名单写进分片规则的作用域。
 
-    Windows 防火墙一条规则只能覆盖一个方向，因此固定为入站/出站两条；
-    规则数量恒为 2，新增封锁、手动解封、到期解封都只改 RemoteAddress。
+    Windows 防火墙一条规则只能覆盖一个方向，因此每个分片是"入站 + 出站"一对；
+    每片最多 SCOPE_CHUNK 个地址，第 1 片沿用旧规则名，升级时不需要额外迁移。
+    名单变短时，多余的分片规则会在同一次脚本里删除。
     """
     addrs = list(dict.fromkeys(str(a) for a in (addrs or []) if a))
     if not addrs:
         return firewall_remove_block_rules()
-    ips = ",\n".join("    " + _ps_literal(a) for a in addrs)
-    specs = (
-        (RULE_BLOCK_IN, "Inbound"),
-        (RULE_BLOCK_OUT, "Outbound"),
-    )
+    chunks = [addrs[i:i + SCOPE_CHUNK] for i in range(0, len(addrs), SCOPE_CHUNK)]
+    pairs = _chunk_rule_pairs(len(chunks))
+    desired = [name for pair in pairs for name in pair]
     lines = [
-        "$ips = @(",
-        ips,
-        ")",
-        "$specs = @(",
-        "  @{ Name = %s; Direction = 'Inbound' }," % _ps_literal(specs[0][0]),
-        "  @{ Name = %s; Direction = 'Outbound' }" % _ps_literal(specs[1][0]),
-        ")",
-        "$names = @(%s, %s)" % (_ps_literal(specs[0][0]), _ps_literal(specs[1][0])),
-        "$existing = @(Get-NetFirewallRule -Name $names -ErrorAction SilentlyContinue)",
-        "if ($existing.Count -eq 2) {",
-        "  Set-NetFirewallRule -Name $names -Enabled True -Action Block -Profile Any "
-        "-RemoteAddress $ips",
-        "} else {",
-        "  foreach ($spec in $specs) {",
-        "    $rule = Get-NetFirewallRule -Name $spec.Name -ErrorAction SilentlyContinue "
-        "| Select-Object -First 1",
-        "    if ($rule) {",
-        "      Set-NetFirewallRule -Name $rule.Name -Enabled True -Direction $spec.Direction "
-        "-Action Block -Profile Any -RemoteAddress $ips",
-        "    } else {",
-        "      New-NetFirewallRule -Name $spec.Name -DisplayName $spec.Name "
-        "-Direction $spec.Direction -Action Block -Enabled True -Profile Any "
-        "-RemoteAddress $ips | Out-Null",
-        "    }",
-        "  }",
-        "}",
-        "$check = @(Get-NetFirewallRule -Name $names -ErrorAction Stop)",
-        "if ($check.Count -ne 2) { throw '防火墙规则写入后校验失败' }",
+        "$desired = @(%s)" % ", ".join(_ps_literal(n) for n in desired),
+        "$stale = @(Get-NetFirewallRule -DisplayName 'IPAutoBlock_Block_*' "
+        "-ErrorAction SilentlyContinue | "
+        "Where-Object { $desired -notcontains $_.DisplayName })",
+        "if ($stale.Count -gt 0) { $stale | Remove-NetFirewallRule -ErrorAction Stop }",
     ]
-    return _run_ps_script(_firewall_script(lines), timeout=240)
+    for index, chunk in enumerate(chunks, 1):
+        var = "$ips%d" % index
+        lines.append("%s = @(" % var)
+        lines.append(",\n".join("    " + _ps_literal(a) for a in chunk))
+        lines.append(")")
+        in_name, out_name = pairs[index - 1]
+        lines.append("$pair%d = @(%s, %s)" % (index, _ps_literal(in_name), _ps_literal(out_name)))
+        lines.append("$specs%d = @(@{ Name = %s; Direction = 'Inbound' }, "
+                     "@{ Name = %s; Direction = 'Outbound' })"
+                     % (index, _ps_literal(in_name), _ps_literal(out_name)))
+        lines.append("$existing%d = @(Get-NetFirewallRule -Name $pair%d "
+                     "-ErrorAction SilentlyContinue)" % (index, index))
+        lines.append("if ($existing%d.Count -eq 2) {" % index)
+        lines.append("  Set-NetFirewallRule -Name $pair%d -Enabled True -Action Block "
+                     "-Profile Any -RemoteAddress %s" % (index, var))
+        lines.append("} else {")
+        lines.append("  foreach ($spec in $specs%d) {" % index)
+        lines.append("    $rule = Get-NetFirewallRule -Name $spec.Name "
+                     "-ErrorAction SilentlyContinue | Select-Object -First 1")
+        lines.append("    if ($rule) {")
+        lines.append("      Set-NetFirewallRule -Name $rule.Name -Enabled True "
+                     "-Direction $spec.Direction -Action Block -Profile Any "
+                     "-RemoteAddress %s" % var)
+        lines.append("    } else {")
+        lines.append("      New-NetFirewallRule -Name $spec.Name -DisplayName $spec.Name "
+                     "-Direction $spec.Direction -Action Block -Enabled True -Profile Any "
+                     "-RemoteAddress %s | Out-Null" % var)
+        lines.append("    }")
+        lines.append("  }")
+        lines.append("}")
+        lines.append("$verify%d = @(Get-NetFirewallRule -Name $pair%d -ErrorAction Stop)" % (index, index))
+        lines.append("if ($verify%d.Count -ne 2) { throw 'firewall verify failed: chunk %d' }"
+                     % (index, index))
+    timeout = 240 if len(addrs) <= 4000 else 420
+    return _run_ps_script(_firewall_script(lines), timeout=timeout)
 
 
 def firewall_delete_rules(names):
@@ -607,38 +703,51 @@ def firewall_list_our_rules():
 
 
 def firewall_rules_detail():
-    """返回 {规则名: 远端地址}。
+    """返回 {规则名: 远端地址}，只枚举本工具自己的规则。
 
-    使用 netsh 一次读取全部规则，避免逐条调用 Get-NetFirewallAddressFilter
-    在规则很多时超时（764 条约 0.7 秒）。
+    以前用 `netsh show rule name=all` 再解析中英文标签，规则多时慢，
+    而且依赖标签语言和换行；现在只取 IPAutoBlock_* 的规则和地址过滤器，
+    输出用制表符分隔，不受系统语言影响。
     """
     rc, out = run_hidden([
-        system_exe("netsh"), "advfirewall", "firewall", "show", "rule", "name=all",
-    ], timeout=120)
+        system_exe("powershell"), "-NoProfile", "-NonInteractive", "-Command",
+        "Get-NetFirewallRule -DisplayName 'IPAutoBlock_*' -ErrorAction SilentlyContinue | "
+        "ForEach-Object { $filter = $_ | Get-NetFirewallAddressFilter "
+        "-ErrorAction SilentlyContinue; "
+        "$addr = if ($filter) { ($filter.RemoteAddress -join ';') } else { '' }; "
+        "\"$($_.DisplayName)`t$addr\" }",
+    ], timeout=90)
     detail = {}
-    name = ""
-    for raw in out.splitlines():
-        line = raw.strip().replace("：", ":")
-        # netsh 的中英文标签空格不一致（Remote IP / 远程IP / 远程 IP），统一去掉空白再匹配
-        compact = re.sub(r"\s+", "", line).lower()
-        if compact.startswith("rulename:") or compact.startswith("规则名称:"):
-            name = line.split(":", 1)[1].strip()
-            if name:
-                detail.setdefault(name, "")
+    if rc != 0:
+        return detail
+    for line in out.splitlines():
+        line = line.strip()
+        if not line or "\t" not in line:
             continue
-        if name and (compact.startswith("remoteip:") or compact.startswith("远程ip:")):
-            value = line.split(":", 1)[1].strip()
-            if value:
-                old = detail.get(name, "")
-                detail[name] = (old + "," + value) if old else value
-    return {k: v for k, v in detail.items() if k.startswith("IPAutoBlock_")}
+        name, value = line.split("\t", 1)
+        name = name.strip()
+        if name.startswith("IPAutoBlock_"):
+            detail[name] = value.strip()
+    return detail
+
+
+def firewall_read_scope():
+    """读取当前封锁规则实际生效的地址集合，用于和配置比对是否漂移。"""
+    detail = firewall_rules_detail()
+    addrs = set()
+    for name, value in detail.items():
+        if not name.startswith(BLOCK_RULE_PREFIX):
+            continue
+        valid, _invalid = split_remote_addresses(value)
+        addrs.update(valid)
+    return addrs
 
 
 def split_remote_addresses(value):
-    """拆分 netsh 的 RemoteIP 列表，规范 /32、/128 并返回 (有效, 无效)。"""
+    """拆分地址列表（支持 ; 和 , 分隔），规范 /32、/128 并返回 (有效, 无效)。"""
     valid = []
     invalid = []
-    for part in str(value or "").split(","):
+    for part in re.split(r"[;,]", str(value or "")):
         raw = part.strip()
         if not raw:
             continue
@@ -834,9 +943,10 @@ class SecurityWatcher(threading.Thread):
             self.backfill(events, minutes)
             return
         if events[-1]["record_id"] < self.last_record_id:
-            self.last_record_id = events[-1]["record_id"]
-            self.mgr.log("[信息] 安全日志已清空或轮转，重新建立监视基线")
-            return
+            # 日志被清空/轮转：重置基线后继续处理本批事件，避免"清一次日志"
+            # 就把刚刚发生的失败记录整段丢掉。
+            self.last_record_id = 0
+            self.mgr.log("[信息] 安全日志已清空或轮转，已重建基线并继续统计当前窗口内事件")
         fresh = [e for e in events if e["record_id"] > self.last_record_id]
         if not fresh:
             return
@@ -875,8 +985,9 @@ def _split_endpoint(text: str):
 
 
 def netstat_connections():
-    """返回 [(本地IP, 远端IP, 状态)]"""
-    rc, out = run_hidden([system_exe("netstat"), "-ano", "-p", "TCP"], timeout=25)
+    """返回 [(本地IP, 远端IP, 状态)]；同时包含 IPv4 与 IPv6。"""
+    # 不带 -p TCP：带 -p 时 netstat 只列出 IPv4 的 TCP，会漏掉 IPv6 连接。
+    rc, out = run_hidden([system_exe("netstat"), "-ano"], timeout=25)
     rows = []
     if rc != 0:
         return rows
@@ -922,6 +1033,9 @@ class DosGuard(threading.Thread):
             self.stop_event.wait(wait)
 
     def poll(self, cfg):
+        # 本机地址会变化（DHCP / 新 VPN / 网卡切换），DoS 轮询里也刷新一次；
+        # refresh_local_ips 自己做了 600 秒节流，不会每 3 秒起一个 PowerShell。
+        self.mgr.refresh_local_ips()
         rows = netstat_connections()
         if not rows:
             return
@@ -973,6 +1087,10 @@ class Manager:
         self._retry_timer = None
         self._applied_scope_hash = ""
         self._last_reconcile = 0.0
+        # 名单索引缓存：按 Store.version 失效，把每次失败登录的 O(n) 扫描降到 O(1)。
+        self._index_lock = threading.Lock()
+        self._index_version = -1
+        self._index = {}
         self.watcher = SecurityWatcher(self)
         self.dos = DosGuard(self)
         self._sweeper = threading.Thread(target=self._sweep_loop, daemon=True, name="ExpirySweeper")
@@ -1053,11 +1171,79 @@ class Manager:
         return m.group(1) if m else ""
 
     # ---- 名单 ----
+    def _scope_index(self, kind: str):
+        """返回名单索引：(精确地址集合, {版本: 合并后的区间列表})。
+
+        网段/范围先按版本合并成互不重叠、按起点排序的区间，查询时二分，
+        否则 4000 条纯网段名单每判定一次都要扫全表（实测约 17 ms）。
+        数据没变时直接复用上次构建的结果。
+        """
+        version = self.store.version
+        with self._index_lock:
+            if self._index_version != version:
+                self._index = {}
+                self._index_version = version
+            cached = self._index.get(kind)
+            if cached is not None:
+                return cached
+            exact, spans = set(), {4: [], 6: []}
+            for scope in self.store.scopes(kind):
+                bounds = _addr_bounds(scope) if scope else None
+                if not bounds:
+                    continue
+                ver, first, last = bounds
+                if first == last:
+                    exact.add(str(ipaddress.ip_address(first)))
+                else:
+                    spans[ver].append((first, last))
+            intervals = {}
+            for ver, items in spans.items():
+                if not items:
+                    continue
+                items.sort()
+                merged = [list(items[0])]
+                for first, last in items[1:]:
+                    if first <= merged[-1][1] + 1:
+                        merged[-1][1] = max(merged[-1][1], last)
+                    else:
+                        merged.append([first, last])
+                intervals[ver] = [tuple(x) for x in merged]
+            cached = (frozenset(exact), intervals)
+            self._index[kind] = cached
+            return cached
+
+    @staticmethod
+    def _scope_hit(index, addr: str) -> bool:
+        exact, intervals = index
+        if not exact and not intervals:
+            return False
+        bounds = _addr_bounds(addr)
+        if not bounds:
+            return False
+        ver, first, last = bounds
+        spans = intervals.get(ver) or []
+        if first == last:
+            canonical = str(ipaddress.ip_address(first))
+            if canonical in exact:
+                return True
+            pos = bisect_right(spans, (first, float("inf")))
+            return pos > 0 and spans[pos - 1][0] <= first <= spans[pos - 1][1]
+        # 范围查询不常见，精确地址逐个比整数即可；区间查最近的一个起点。
+        for item in exact:
+            try:
+                value = int(ipaddress.ip_address(item))
+            except ValueError:
+                continue
+            if first <= value <= last:
+                return True
+        pos = bisect_right(spans, (last, float("inf")))
+        return pos > 0 and spans[pos - 1][1] >= first
+
     def is_allowed(self, addr: str) -> bool:
-        return any(addr_overlap(scope, addr) for scope in self.store.scopes("allow"))
+        return self._scope_hit(self._scope_index("allow"), addr)
 
     def is_blocked(self, addr: str) -> bool:
-        return any(addr_overlap(scope, addr) for scope in self.store.scopes("block"))
+        return self._scope_hit(self._scope_index("block"), addr)
 
     def entry_expiry(self, item):
         raw = item.get("expires")
@@ -1080,10 +1266,8 @@ class Manager:
 
     # ---- 封锁 ----
     def _sync_firewall(self, force: bool = False):
-        """把配置中的全部封锁地址写入两条固定规则的作用域。"""
-        entries = self.store.entries("block")
-        addrs = list(dict.fromkeys(
-            (item or {}).get("addr") for item in entries if (item or {}).get("addr")))
+        """把配置中的全部封锁地址写入分片规则的作用域。"""
+        addrs = list(dict.fromkeys(a for a in self.store.scopes("block") if a))
         digest = hashlib.sha256("\n".join(addrs).encode("utf-8")).hexdigest()
         with self._firewall_lock:
             if not force and digest == self._applied_scope_hash:
@@ -1195,7 +1379,12 @@ class Manager:
             return True, ""
 
     def _commit_firewall_change(self):
-        """名单改动后的同步策略：界面线程不等待，后台合并写入。"""
+        """名单改动后的同步策略：界面线程不等待，后台合并写入。
+
+        注意：异步模式下返回 True 只表示"已入队"，不代表规则已经写进防火墙；
+        真正的结果通过 sync_status()/日志暴露，失败会自动重试并在下次
+        5 分钟校准时重新对齐。回滚逻辑只对同步模式生效。
+        """
         if self.async_firewall:
             self.request_sync()
             return True, ""
@@ -1449,17 +1638,22 @@ class Manager:
                 self.expire_due()
                 self._prune_state()
                 if time.time() - self._last_reconcile >= 300:
-                    # 外部修改规则后也能自动恢复；仅写作用域，不重复做高开销迁移扫描。
-                    ok, msg = self._sync_firewall(force=True)
-                    if not ok:
-                        self.log("[警告] 定期防火墙校准失败：%s" % msg)
+                    # 每 5 分钟核对一次实际规则是否与配置一致，只有漂移时才重写；
+                    # 避免无谓地反复写几万个地址。
+                    current = firewall_read_scope()
+                    wanted = {a for a in self.store.scopes("block") if a}
+                    if current != wanted:
+                        self.log("[信息] 检测到防火墙规则与名单不一致，正在重新校准")
+                        ok, msg = self._sync_firewall(force=True)
+                        if not ok:
+                            self.log("[警告] 定期防火墙校准失败：%s" % msg)
                     self._last_reconcile = time.time()
             except Exception as exc:                            # pragma: no cover
                 self.log("[错误] 后台维护任务失败：%s" % exc)
             self.watcher.stop_event.wait(30)
 
     def reconcile(self):
-        """把防火墙规则与封锁名单对齐，并把旧版按 IP 的规则合并进两条固定规则。"""
+        """把防火墙规则与封锁名单对齐，并把旧版按 IP 的规则并入分片规则。"""
         with self.lock:
             self._reconcile()
 
@@ -1484,7 +1678,7 @@ class Manager:
             self.log("[警告] 发现 %d 条 IPAutoBlock_ 遗留规则，但读不到远端地址，已原样保留" % len(existing))
         ok, msg = self._sync_firewall(force=True)
         if not ok:
-            self.log("[错误] 合并防火墙规则失败：%s" % msg)
+            self.log("[错误] 防火墙规则校准失败：%s" % msg)
             return
         legacy = []
         for name in sorted(existing):
@@ -1499,7 +1693,7 @@ class Manager:
         if legacy:
             ok, msg = firewall_delete_rules(legacy)
             if ok:
-                self.log("[信息] 已清理 %d 条旧版单 IP 规则，保留 2 条合并规则" % len(legacy))
+                self.log("[信息] 已清理 %d 条旧版单 IP 规则，改为按分片合并规则管理" % len(legacy))
             else:
                 self.log("[警告] 旧版单 IP 规则清理失败：%s" % msg)
 
@@ -1551,13 +1745,48 @@ def set_autostart(enable: bool):
     return rc == 0 or "找不到" in out or "cannot find" in out.lower(), out
 
 
+def autostart_target() -> str:
+    """读取开机自启动任务当前指向的可执行文件路径；没有任务时返回空字符串。"""
+    rc, out = run_hidden([
+        system_exe("schtasks"), "/query", "/tn", "IPAutoBlock", "/xml", "ONE",
+    ], timeout=30)
+    if rc != 0:
+        return ""
+    match = re.search(r"<Command>(.*?)</Command>", out, re.S | re.I)
+    if not match:
+        return ""
+    return html.unescape(match.group(1)).strip()
+
+
+def autostart_needs_refresh() -> bool:
+    """安装包换了文件名或路径后，任务计划仍指向旧文件，需要重新创建。"""
+    if not getattr(sys, "frozen", False):
+        return False
+    target = autostart_target()
+    if not target:
+        return True
+    return os.path.normcase(os.path.abspath(target)) != os.path.normcase(
+        os.path.abspath(sys.executable))
+
+
 def single_instance_guard():
-    """返回 (mutex_handle, 是否已存在实例)。"""
+    """返回 (mutex_handle, 是否已存在实例)。
+
+    CreateMutexW 在"已有一个高完整性实例、当前进程是标准权限"时返回
+    ERROR_ACCESS_DENIED(5) 而不是 ERROR_ALREADY_EXISTS(183)，只认 183
+    会漏判并导致双开，所以两种错误码都算"已存在"，再用 OpenMutex 兜底。
+    """
     global _MUTEX_HANDLE
     try:
-        handle = ctypes.windll.kernel32.CreateMutexW(None, False, MUTEX_NAME)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
         _MUTEX_HANDLE = handle
-        return handle, ctypes.windll.kernel32.GetLastError() == 183
+        err = ctypes.get_last_error()
+        if err in (183, 5):
+            return handle, True
+        return handle, another_instance_running()
     except Exception:
         return None, False
 
@@ -1566,11 +1795,16 @@ _MUTEX_HANDLE = None
 
 
 def another_instance_running() -> bool:
-    """检测是否已有实例持有互斥量。"""
+    """检测是否已有实例持有互斥量（标准权限也能打开 SYNCHRONIZE）。"""
     try:
-        handle = ctypes.windll.kernel32.OpenMutexW(0x00100000, False, MUTEX_NAME)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenMutexW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+        kernel32.OpenMutexW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.OpenMutexW(0x00100000, False, MUTEX_NAME)
         if handle:
-            ctypes.windll.kernel32.CloseHandle(handle)
+            kernel32.CloseHandle(handle)
             return True
         return False
     except Exception:

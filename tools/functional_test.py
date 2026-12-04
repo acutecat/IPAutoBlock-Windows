@@ -32,6 +32,7 @@ import qtui  # noqa: E402
 import version  # noqa: E402
 
 # 无论是否以管理员身份启动，功能测试都不能触碰真实防火墙或计划任务。
+_REAL_FIREWALL_SET_SCOPE = core.firewall_set_scope
 core.is_admin = lambda: False
 core.firewall_set_scope = lambda _addrs: (False, "测试环境未注入模拟防火墙")
 core.firewall_rules_detail = lambda: {}
@@ -422,6 +423,14 @@ check("配置字段类型错误会安全回退",
 check("名单只丢弃坏条目并保留有效地址",
       [x["addr"] for x in store_sanitized.data["allow"]] == ["192.0.2.1"],
       store_sanitized.data["allow"])
+core.CONFIG_FILE.write_text(
+    '{"block":[{"addr":"198.51.100.9","expires":"not-a-date"},'
+    '{"addr":"198.51.100.10","expires":null}]}', encoding="utf-8")
+store_warn = core.Store()
+check("坏到期时间按永久保留并给出提示",
+      store_warn.data["block"][0].get("expires") is None
+      and "到期时间无法解析" in (store_warn.load_note or ""),
+      {"expires": store_warn.data["block"][0].get("expires"), "note": store_warn.load_note})
 core.CONFIG_FILE.write_bytes(bak_bytes)
 
 # --- 遗留防火墙规则认领与合并清理 ---
@@ -486,6 +495,87 @@ window.manager.stop(flush_timeout=8)
 check("退出前刷新最后一次防火墙变更",
       any("203.0.113.201" in scope for scope in retry_scopes), retry_scopes[-1] if retry_scopes else [])
 qapp.processEvents()
+
+# --- 公共工具函数 ---
+check("时长格式化 1 天 1 分钟", core.human_duration(1441) == "1 天 1 分钟", core.human_duration(1441))
+check("时长格式化 2 小时 30 分钟", core.human_duration(150) == "2 小时 30 分钟", core.human_duration(150))
+check("时长格式化 30 分钟", core.human_duration(30) == "30 分钟", core.human_duration(30))
+check("识别 IPv4 全地址段", core.is_full_range("0.0.0.0-255.255.255.255"))
+check("识别 IPv6 全地址段", core.is_full_range("::/0"))
+check("普通网段不是全地址段", not core.is_full_range("10.0.0.0/8"))
+check("地址命中年名单", core.addr_hits_any("10.1.2.3", {"10.0.0.0/8"}) == "10.0.0.0/8")
+check("地址不命中年名单", core.addr_hits_any("192.0.2.1", {"10.0.0.0/8"}) == "")
+check("设置边界三处一致",
+      core.LIMITS["attempts"] == (1, 100000) and core.LIMITS["days"] == (1, 3650)
+      and core.LIMITS["block_minutes"] == (1, 525600), core.LIMITS)
+valid, invalid = core.split_remote_addresses("198.51.100.7/32; 10.0.0.0/8, bogus")
+check("作用域拆分兼容分号与逗号", valid == ["198.51.100.7", "10.0.0.0/8"] and invalid == ["bogus"],
+      {"valid": valid, "invalid": invalid})
+
+# --- 防火墙分片 ---
+captured_scripts = []
+old_run_ps = core._run_ps_script
+core._run_ps_script = lambda script, timeout=180: (captured_scripts.append(script), (True, ""))[1]
+try:
+    _REAL_FIREWALL_SET_SCOPE(["198.51.100.%d" % i for i in range(1, 1201)])
+    script_1200 = captured_scripts[-1]
+    check("1200 个地址分成 3 组规则",
+          all(name in script_1200 for name in ("IPAutoBlock_Block_In", "IPAutoBlock_Block_In_2",
+                                              "IPAutoBlock_Block_In_3")), len(script_1200))
+    check("分片脚本包含多余规则清理", "$desired -notcontains" in script_1200)
+    check("分片脚本逐片校验", script_1200.count("Get-NetFirewallRule -Name $pair") == 6,
+          script_1200.count("Get-NetFirewallRule -Name $pair"))
+    captured_scripts.clear()
+    _REAL_FIREWALL_SET_SCOPE([])
+    check("空名单删除整组规则", "IPAutoBlock_Block_*" in captured_scripts[-1]
+          and "Remove-NetFirewallRule" in captured_scripts[-1])
+finally:
+    core._run_ps_script = old_run_ps
+
+# --- 名单索引随配置失效 ---
+window.store.add_entry("block", {"addr": "198.18.0.0/16", "note": "索引测试",
+                                 "source": "手动", "added": core.now_str(), "expires": None})
+check("网段封锁走索引命中", window.manager.is_blocked("198.18.3.4"))
+check("索引不影响未命中判断", not window.manager.is_blocked("203.0.113.4"))
+window.store.remove_entry("block", "198.18.0.0/16")
+check("删除后索引立即失效", not window.manager.is_blocked("198.18.3.4"))
+
+# --- 安全日志清空/轮转不丢事件 ---
+class _FakeMgr:
+    def __init__(self, store):
+        self.store = store
+        self.logs = []
+        self.got = []
+        self.last_error = ""
+        self.last_check = None
+        self.last_success = None
+
+    def log(self, msg):
+        self.logs.append(msg)
+
+    def on_failed_login(self, *args):
+        self.got.append(args)
+
+    def notify_change(self):
+        pass
+
+old_run_hidden = core.run_hidden
+old_parse = core.parse_security_events
+core.run_hidden = lambda *a, **k: (0, "")
+core.parse_security_events = lambda xml: [
+    {"record_id": i, "time": datetime.now(), "ip": "203.0.113.%d" % i,
+     "user": "u", "logon_type": "3", "event_id": 4625} for i in (1, 2, 3)]
+try:
+    watcher = core.SecurityWatcher(_FakeMgr(window.store))
+    watcher.last_record_id = 100
+    watcher._last_baseline_check = time.time()
+    watcher.poll()
+    check("日志清空后重建基线并继续统计",
+          watcher.last_record_id == 3 and len(watcher.mgr.got) == 3,
+          {"last_record_id": watcher.last_record_id, "events": len(watcher.mgr.got)})
+finally:
+    core.run_hidden = old_run_hidden
+    core.parse_security_events = old_parse
 
 print("----")
 print("失败项:", failures if failures else "无")

@@ -6,10 +6,10 @@ import os
 from PyQt5.QtCore import QLineF, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import (QColor, QFont, QFontMetrics, QIcon, QIntValidator,
                          QPainter, QPainterPath, QPen, QPixmap)
-from PyQt5.QtWidgets import (QAbstractItemView, QAction, QApplication, QCheckBox, QComboBox,
+from PyQt5.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
                              QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
                              QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
-                             QPlainTextEdit, QPushButton, QSizePolicy, QStackedWidget, QTabBar,
+                             QPlainTextEdit, QPushButton, QStackedWidget, QTabBar,
                              QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout,
                              QWidget)
 
@@ -333,23 +333,6 @@ def make_shield_pixmap(size=30):
     return pixmap
 
 
-class EmptyOverlay(QLabel):
-    def __init__(self, table: QTableWidget):
-        super().__init__(table.viewport())
-        self.table = table
-        self.setObjectName("empty")
-        self.setAlignment(Qt.AlignCenter)
-        self.setText("无数据")
-        self.setAttribute(Qt.WA_TransparentForMouseEvents)
-        table.viewport().installEventFilter(self)
-        self.hide()
-
-    def eventFilter(self, obj, event):
-        if obj is self.table.viewport():
-            self.setGeometry(0, 0, obj.width(), obj.height())
-        return False
-
-
 def create_table() -> QTableWidget:
     table = QTableWidget(0, 0)
     table.setShowGrid(False)
@@ -554,6 +537,9 @@ class ListWindow(QDialog):
         for table in self.tables.values():
             table.itemSelectionChanged.connect(self._update_buttons)
             table.setColumnCount(0)
+        # 增量刷新用：记住每种名单已渲染的行内容和列结构。
+        self._rows_cache = {"allow": [], "block": []}
+        self._structure_key = {"allow": None, "block": None}
         self.stack.addWidget(self.table_allow)
         self.stack.addWidget(self.table_block)
         table_layout.addWidget(self.stack)
@@ -587,9 +573,6 @@ class ListWindow(QDialog):
         close.clicked.connect(self.close)
         layout.addWidget(close)
         return header
-
-    def mousePressEvent(self, event):
-        super().mousePressEvent(event)
 
     # ---- 工具栏 ----
     def _build_toolbar(self) -> QWidget:
@@ -670,6 +653,7 @@ class ListWindow(QDialog):
     def refresh(self):
         table = self.tables[self.kind]
         columns = self._columns()
+        keys = tuple(c[0] for c in columns)
         keyword = self.search.text().strip().lower()
         rows = self.app.list_rows(self.kind)
         if keyword:
@@ -680,24 +664,65 @@ class ListWindow(QDialog):
         table.setUpdatesEnabled(False)
         table.blockSignals(True)
         try:
-            table.setColumnCount(len(columns))
-            table.setHorizontalHeaderLabels([c[1] for c in columns])
-            header = table.horizontalHeader()
-            for index, (_key, _title, width, mode) in enumerate(columns):
-                header.setSectionResizeMode(index, mode)
-                if mode == QHeaderView.Fixed:
-                    table.setColumnWidth(index, width)
-            table.setRowCount(len(rows))
-            for r, row in enumerate(rows):
-                for index, (key, _title, _w, _m) in enumerate(columns):
-                    text = str(row.get(key, ""))
-                    item = QTableWidgetItem(text)
+            if self._structure_key.get(self.kind) != keys:
+                table.setColumnCount(len(columns))
+                table.setHorizontalHeaderLabels([c[1] for c in columns])
+                header = table.horizontalHeader()
+                for index, (_key, _title, width, mode) in enumerate(columns):
+                    header.setSectionResizeMode(index, mode)
+                    if mode == QHeaderView.Fixed:
+                        table.setColumnWidth(index, width)
+                self._structure_key[self.kind] = keys
+                self._rows_cache[self.kind] = []
+
+            old = self._rows_cache.get(self.kind) or []
+            # 缓存只存"每行的文本签名"，不持有 row 字典本身，避免外部改了字典
+            # 之后比较仍然相等；同时签名比较比逐个控件读文本便宜。
+            signatures = [tuple(str(row.get(key, "")) for key in keys) for row in rows]
+            # 追加/截断走增量；中间插入或删除才整表重建。
+            # 目的是让"攻击期间每 100ms 一次的刷新"只写变化的那几行。
+            prefix = 0
+            limit = min(len(old), len(signatures))
+            while prefix < limit and old[prefix] == signatures[prefix]:
+                prefix += 1
+            if len(old) == len(signatures):
+                if prefix == len(signatures):
+                    start = stop = 0          # 完全没变，一个单元格都不碰
+                else:
+                    suffix = 0
+                    while suffix < (len(signatures) - prefix) and \
+                            old[-1 - suffix] == signatures[-1 - suffix]:
+                        suffix += 1
+                    start, stop = prefix, len(signatures) - suffix
+            elif len(old) < len(signatures) and prefix == len(old):
+                table.setRowCount(len(signatures))
+                start, stop = len(old), len(signatures)
+            elif len(signatures) < len(old) and prefix == len(signatures):
+                table.setRowCount(len(signatures))
+                start = stop = 0              # 纯截断，剩下的行内容不变
+            else:
+                table.setRowCount(len(signatures))
+                start, stop = 0, len(signatures)
+
+            for r in range(start, stop):
+                row = rows[r]
+                for index, col_key in enumerate(keys):
+                    text = str(row.get(col_key, ""))
+                    item = table.item(r, index)
+                    if item is None:
+                        item = QTableWidgetItem()
+                        table.setItem(r, index, item)
+                    if item.text() != text:
+                        item.setText(text)
                     item.setData(Qt.UserRole, row["addr"])
-                    if key == "note" and text:
+                    if col_key == "note" and text:
                         item.setToolTip(text)
-                    table.setItem(r, index, item)
-                if previous_addr and row["addr"] == previous_addr:
-                    table.setCurrentCell(r, 0)
+            self._rows_cache[self.kind] = signatures
+            if previous_addr:
+                for r, row in enumerate(rows):
+                    if row["addr"] == previous_addr:
+                        table.setCurrentCell(r, 0)
+                        break
             table.verticalScrollBar().setValue(scroll_pos)
         finally:
             table.blockSignals(False)
