@@ -28,6 +28,9 @@ def slow_scope(addrs):
 core.is_admin = lambda: True
 core.firewall_set_scope = slow_scope
 store = core.Store()
+# 性能测试只测“已有配置后批量封锁”的保存/同步开销；先落一份空配置，
+# 避免首次运行保护在计时区间里额外做一次恢复/保存。
+store.save()
 manager = core.Manager(store, async_firewall=True)
 real_save = store.save
 save_calls = [0]
