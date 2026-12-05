@@ -13,6 +13,9 @@ import time
 _test_appdata = tempfile.mkdtemp(prefix="ipab_ci_")
 os.environ["APPDATA"] = _test_appdata
 os.environ["IPAB_NO_BACKUP"] = "1"
+# CI 只做界面/逻辑回归；不要启动安全日志监视和本机账户刷新线程，
+# 否则后台线程可能在用例中途覆盖测试注入的账户缓存，造成偶发失败。
+os.environ["IPAB_PREVIEW"] = "1"
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
