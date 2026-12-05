@@ -15,12 +15,23 @@ from datetime import datetime, timedelta
 _TEST_APPDATA = tempfile.mkdtemp(prefix="ipab_preview_")
 os.environ["APPDATA"] = _TEST_APPDATA
 os.environ["IPAB_NO_BACKUP"] = "1"
+os.environ["IPAB_PREVIEW"] = "1"       # 关键：禁止 App 启动真实防火墙/安全日志引擎
 atexit.register(lambda: shutil.rmtree(_TEST_APPDATA, ignore_errors=True))
 
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
+import core  # noqa: E402
 import main  # noqa: E402
 import qtui  # noqa: E402
+
+# 双保险：即使有人去掉 IPAB_PREVIEW，也不允许预览脚本触碰真实防火墙/计划任务。
+core.is_admin = lambda: True
+core.firewall_set_scope = lambda _addrs: (True, "")
+core.firewall_rules_metadata = lambda: ({}, "")
+core.firewall_rules_detail = lambda: {}
+core.firewall_list_our_rules = lambda: set()
+core.firewall_delete_rules = lambda _names: (True, "")
+core.set_autostart = lambda _enable: (True, "")
 
 
 def pump(app, seconds=0.6):
