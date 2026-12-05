@@ -1,6 +1,6 @@
 # IP 自动封锁（Windows 版）
 
-![version](https://img.shields.io/badge/version-v1.3.0-1f6fd0)
+![version](https://img.shields.io/badge/version-v1.3.1-1f6fd0)
 ![CI](https://github.com/acutecat/IPAutoBlock-Windows/actions/workflows/ci.yml/badge.svg?branch=dev)
 ![release](https://img.shields.io/github/v/release/acutecat/IPAutoBlock-Windows?label=release)
 

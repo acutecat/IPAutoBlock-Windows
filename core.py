@@ -1772,21 +1772,26 @@ def autostart_needs_refresh() -> bool:
 def single_instance_guard():
     """返回 (mutex_handle, 是否已存在实例)。
 
-    CreateMutexW 在"已有一个高完整性实例、当前进程是标准权限"时返回
-    ERROR_ACCESS_DENIED(5) 而不是 ERROR_ALREADY_EXISTS(183)，只认 183
-    会漏判并导致双开，所以两种错误码都算"已存在"，再用 OpenMutex 兜底。
+    CreateMutexW 在"已有一个高完整性实例、当前进程是标准权限"时会失败并返回
+    ERROR_ACCESS_DENIED(5)，只认 ERROR_ALREADY_EXISTS(183) 会漏判、导致双开；
+    但反过来，创建成功后不能再调用 OpenMutex 判断——那会打开自己刚创建的
+    互斥量，永远得到"已存在"（1.3.0 就是这么误报的）。
     """
     global _MUTEX_HANDLE
     try:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
         kernel32.CreateMutexW.restype = ctypes.c_void_p
+        # CreateMutexW 成功时不会把 last error 清零，必须先手动重置，
+        # 否则线程里残留的 183/5 会让新进程误判"已有实例"。
+        ctypes.set_last_error(0)
         handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
-        _MUTEX_HANDLE = handle
-        err = ctypes.get_last_error()
-        if err in (183, 5):
-            return handle, True
-        return handle, another_instance_running()
+        if handle:
+            _MUTEX_HANDLE = handle
+            return handle, ctypes.get_last_error() == 183
+        # 创建失败：5 = 同名对象存在但无权限；其余情况用 OpenMutex 复核，
+        # 避免"没有创建 Global 对象权限"被当成"程序已在运行"。
+        return None, another_instance_running()
     except Exception:
         return None, False
 
@@ -1795,18 +1800,24 @@ _MUTEX_HANDLE = None
 
 
 def another_instance_running() -> bool:
-    """检测是否已有实例持有互斥量（标准权限也能打开 SYNCHRONIZE）。"""
+    """检测是否已有实例持有互斥量（标准权限也能打开 SYNCHRONIZE）。
+
+    OpenMutex 返回 ERROR_ACCESS_DENIED(5) 说明对象确实存在、只是权限不足，
+    同样算"已有实例"；ERROR_FILE_NOT_FOUND(2) 才是真的没有。
+    """
     try:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.OpenMutexW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
         kernel32.OpenMutexW.restype = ctypes.c_void_p
         kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
         kernel32.CloseHandle.restype = ctypes.c_int
+        ctypes.set_last_error(0)
         handle = kernel32.OpenMutexW(0x00100000, False, MUTEX_NAME)
+        err = ctypes.get_last_error()
         if handle:
             kernel32.CloseHandle(handle)
             return True
-        return False
+        return err == 5
     except Exception:
         return False
 
