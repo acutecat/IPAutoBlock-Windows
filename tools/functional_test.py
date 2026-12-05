@@ -577,6 +577,18 @@ finally:
     core.run_hidden = old_run_hidden
     core.parse_security_events = old_parse
 
+# --- 单实例互斥量 ---
+_old_mutex = core.MUTEX_NAME
+core.MUTEX_NAME = "Global\\IPAutoBlock.Test.%d" % os.getpid()
+try:
+    _h1, first_run = core.single_instance_guard()
+    _h2, second_run = core.single_instance_guard()
+    check("单实例：首次启动不误判", first_run is False, first_run)
+    check("单实例：再次启动能识别", second_run is True, second_run)
+    check("单实例：OpenMutex 复核一致", core.another_instance_running() is True)
+finally:
+    core.MUTEX_NAME = _old_mutex
+
 print("----")
 print("失败项:", failures if failures else "无")
 sys.exit(1 if failures else 0)
