@@ -29,8 +29,7 @@ $version = (& $python -c "import version; print(version.APP_VERSION)").Trim()
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "version.py 中的 APP_VERSION 必须是 x.y.z，当前：$version" }
 $parts = $version.Split('.')
 $quad = "$($parts[0]), $($parts[1]), $($parts[2]), 0"
-$year = (Get-Date).Year
-$copyright = "Copyright © 2025-$year GK.2"
+$copyright = "Copyright © 2025-present GK.2"
 $versionInfo = @"
 VSVersionInfo(
   ffi=FixedFileInfo(

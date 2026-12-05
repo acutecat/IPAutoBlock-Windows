@@ -6,7 +6,7 @@ LICENSE_NAME_EN = "GK.2 Permissive Attribution License 1.0"
 LICENSE_TEXT = """GK.2 Permissive Attribution License 1.0
 GK.2 宽松署名许可协议 1.0
 
-Copyright © 2025-2026 GK.2
+Copyright © 2025-present GK.2
 
 一、许可授予
 

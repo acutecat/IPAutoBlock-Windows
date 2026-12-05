@@ -483,6 +483,7 @@ class ListWindow(QDialog):
     def __init__(self, parent, app):
         super().__init__(parent)
         self.app = app
+        self.can_edit = core.is_admin()
         self.kind = "allow"
         self.setWindowTitle("允许 / 封锁名单")
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
@@ -590,6 +591,9 @@ class ListWindow(QDialog):
         menu.addAction("IP 地址 / 网段 / 范围", self._add_entry)
         menu.addAction("从文本批量导入", self._import_file)
         self.btn_add.setMenu(menu)
+        if not self.can_edit:
+            self.btn_add.setEnabled(False)
+            self.btn_add.setToolTip("需要管理员权限")
         layout.addWidget(self.btn_add)
 
         self.btn_del = QPushButton("删除")
@@ -734,7 +738,9 @@ class ListWindow(QDialog):
     def _update_buttons(self):
         table = self.tables[self.kind]
         selected = bool(table.selectedItems())
-        self.btn_del.setEnabled(selected)
+        self.btn_del.setEnabled(self.can_edit and selected)
+        if not self.can_edit:
+            self.btn_del.setToolTip("需要管理员权限")
         self.btn_export.setEnabled(table.rowCount() > 0)
 
     def _selected_addr(self):
@@ -747,11 +753,17 @@ class ListWindow(QDialog):
 
     # ---- 操作 ----
     def _add_entry(self):
+        if not self.can_edit:
+            QMessageBox.warning(self, "权限不足", "需要管理员权限才能修改名单。")
+            return
         AddDialog(self, self.kind, self.app.submit_new_entry,
                   self.app.auto_expiry_days(), self.app.auto_expiry_text()).exec_()
         self.refresh()
 
     def _import_file(self):
+        if not self.can_edit:
+            QMessageBox.warning(self, "权限不足", "需要管理员权限才能修改名单。")
+            return
         path, _ = QFileDialog.getOpenFileName(self, "选择包含 IP 的文本文件", "",
                                               "文本文件 (*.txt *.csv);;所有文件 (*.*)")
         if not path:
@@ -767,6 +779,9 @@ class ListWindow(QDialog):
         QMessageBox.information(self, "导入完成", "成功导入 %d 条，失败 %d 条" % (added, failed))
 
     def _delete_selected(self):
+        if not self.can_edit:
+            QMessageBox.warning(self, "权限不足", "需要管理员权限才能修改名单。")
+            return
         addr = self._selected_addr()
         if not addr:
             return
@@ -878,8 +893,7 @@ class AboutDialog(QDialog):
         root.addWidget(self.version_label)
         root.addSpacing(8)
 
-        span = "2025-%d" % year if year > 2025 else "2025"
-        self.copyright_label = QLabel("Copyright © %s GK.2" % span)
+        self.copyright_label = QLabel("Copyright © 2025-present GK.2")
         self.copyright_label.setAlignment(Qt.AlignCenter)
         self.copyright_label.setStyleSheet("color:%s;" % MUTED)
         root.addWidget(self.copyright_label)

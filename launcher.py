@@ -40,27 +40,36 @@ def _show_error(message: str) -> None:
             pass
 
 
+def _report_failure(detail: str) -> None:
+    log_path = _write_startup_log(detail)
+    message = (
+        "程序启动失败，无法继续运行。\n\n"
+        "请依次确认：\n"
+        "1. 系统为 Windows 10 / Server 2016 或更高版本（x64）；\n"
+        "2. 已安装 Microsoft Visual C++ 2015-2022 x64 运行库（vc_redist.x64.exe）；\n"
+        "3. 已安装最新的 Windows 系统更新；\n"
+        "4. 先把 exe 复制到本地磁盘再运行，不要在网络盘、压缩包或只读目录中直接运行。\n\n"
+        "技术信息：\n" + detail
+    )
+    if log_path:
+        message += "\n\n详细日志：" + log_path
+    _show_error(message[-2000:])
+
+
 def main() -> None:
     try:
         import main as app_main
     except Exception:
-        detail = traceback.format_exc()
-        log_path = _write_startup_log(detail)
-        message = (
-            "程序缺少必要的系统运行组件，无法启动。\n\n"
-            "请依次确认：\n"
-            "1. 系统为 Windows 10 / Server 2016 或更高版本（x64）；\n"
-            "2. 已安装 Microsoft Visual C++ 2015-2022 x64 运行库（vc_redist.x64.exe）；\n"
-            "3. 已安装最新的 Windows 系统更新；\n"
-            "4. 先把 exe 复制到本地磁盘再运行，不要在网络盘、压缩包或只读目录中直接运行。\n\n"
-            "技术信息：\n" + detail
-        )
-        if log_path:
-            message += "\n\n详细日志：" + log_path
-        _show_error(message[-2000:])
+        _report_failure(traceback.format_exc())
         raise SystemExit(1)
 
-    app_main.main()
+    try:
+        app_main.main()
+    except SystemExit:
+        raise
+    except Exception:
+        _report_failure(traceback.format_exc())
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

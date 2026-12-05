@@ -87,6 +87,10 @@ class App(QMainWindow):
         self.load_vars()
         self.sync_states()
         self._setup_autosave()
+        if not core.is_admin():
+            # 标准用户只能查看：设置控件禁用，避免改了界面却保存失败。
+            for widget in self._settings_controls:
+                widget.setEnabled(False)
         self.setup_tray()
 
         self.status_timer = QTimer(self)
@@ -133,6 +137,13 @@ class App(QMainWindow):
 
         card_layout.addWidget(self._build_footer())
         root.addWidget(self.card, 1)
+        self._settings_controls = [
+            self.chk_auto, self.edit_attempts, self.edit_minutes,
+            self.chk_account, self.edit_account_attempts, self.edit_account_minutes,
+            self.chk_expiry, self.edit_expiry_value,
+            self.chk_dos, self.combo_iface, self.edit_threshold, self.edit_dos_minutes,
+            self.chk_autostart,
+        ]
 
     def _build_header(self) -> QWidget:
         header = QWidget()
@@ -213,6 +224,30 @@ class App(QMainWindow):
         self.edit_minutes = self._num_edit(grid, 1, "几分钟内", *core.LIMITS["minutes"])
         grid.setColumnStretch(2, 1)
         indent_layout.addLayout(grid)
+        indent_layout.addSpacing(12)
+
+        self.chk_account = CheckBox("启用账户保护（防止多 IP 分摊攻击）")
+        self.chk_account.setChecked(True)
+        self.chk_account.stateChanged.connect(lambda _s: self.sync_states())
+        indent_layout.addWidget(self.chk_account)
+        indent_layout.addSpacing(8)
+
+        line_account = QLabel("Windows 按账户名累计失败次数；多个 IP 各试几次也可能锁账户。"
+                              "达到下列阈值时，封锁参与该账户的来源 IP；无来源记录只告警。")
+        line_account.setWordWrap(True)
+        indent_layout.addWidget(line_account)
+        indent_layout.addSpacing(10)
+
+        grid_account = QGridLayout()
+        grid_account.setHorizontalSpacing(16)
+        grid_account.setVerticalSpacing(8)
+        grid_account.setColumnMinimumWidth(0, 110)
+        self.edit_account_attempts = self._num_edit(
+            grid_account, 0, "同一账户失败", *core.LIMITS["account_attempts"])
+        self.edit_account_minutes = self._num_edit(
+            grid_account, 1, "统计分钟", *core.LIMITS["account_minutes"])
+        grid_account.setColumnStretch(2, 1)
+        indent_layout.addLayout(grid_account)
         indent_layout.addSpacing(12)
 
         self.chk_expiry = CheckBox("启动封锁过期")
@@ -415,12 +450,16 @@ class App(QMainWindow):
         self.fail_table.setRowCount(len(rows))
         for i, ev in enumerate(rows):
             desc = "登录失败" if ev["event_id"] == 4625 else "Kerberos 预认证失败"
-            cells = (ev["time"].strftime("%m-%d %H:%M:%S"), ev["ip"], ev.get("user") or "-",
+            cells = (ev["time"].strftime("%m-%d %H:%M:%S"),
+                     ev.get("ip") or "本机/无来源",
+                     ev.get("user_key") or ev.get("user") or "-",
                      str(ev["event_id"]), desc)
             for col, text in enumerate(cells):
                 self.fail_table.setItem(i, col, QTableWidgetItem(text))
         source = ("来源：%s" % os.path.basename(path)) if path else "来源：当前安全日志"
         more = "，仅显示最近 300 条" if len(events) > 300 else ""
+        if len(events) >= 2000:
+            more += "；已达到单次查询上限 2000 条，更早记录可能未显示"
         self.fail_tip.setText("共 %d 条失败记录 · %s%s" % (len(events), source, more))
         self.append_log("[信息] 读取到最近登录失败记录 %d 条（%s）" % (len(events), source))
         if pending and not self._closing:
@@ -433,24 +472,49 @@ class App(QMainWindow):
             self.fail_tip.setText("请先在表格中选中要封锁的行（按住 Ctrl 可多选）。")
             return
         ips = []
+        no_source = 0
         for r in rows:
             if 0 <= r < len(self.fail_events):
-                ip = self.fail_events[r]["ip"]
+                ip = self.fail_events[r].get("ip") or ""
+                if not ip:
+                    no_source += 1
+                    continue
                 if ip not in ips:
                     ips.append(ip)
+        if not ips:
+            self.fail_tip.setText("选中的记录没有来源 IP（本机/无来源），无法按 IP 封锁。")
+            return
+        if no_source:
+            self.append_log("[信息] 选中记录中有 %d 条无来源地址，已跳过（无法按 IP 封锁）"
+                            % no_source)
         if not core.is_admin():
             self.fail_tip.setText("需要管理员权限才能写入防火墙规则，请先以管理员身份重新启动。")
             return
+        safe_ips, unsafe = [], []
+        for ip in ips:
+            reason = self.dangerous_block_reason(ip)
+            if reason:
+                unsafe.append((ip, reason))
+            else:
+                safe_ips.append(ip)
+        if unsafe:
+            self.append_log("[警告] 批量封锁跳过 %d 个可能切断本机的地址：%s" % (
+                len(unsafe), "；".join("%s（%s）" % item for item in unsafe[:5])))
+        if not safe_ips:
+            self.fail_tip.setText("选中的地址都包含本机地址或全地址段，已全部跳过。")
+            return
         added_entries, skipped_entries = self.manager.block_many([
             {"addr": ip, "note": "从失败记录加入", "source": "手动", "expires": None}
-            for ip in ips
+            for ip in safe_ips
         ])
         added, skipped = len(added_entries), len(skipped_entries)
         for ip, msg in skipped_entries:
             if msg:
                 self.append_log("[信息] %s 未加入封锁：%s" % (ip, msg))
-        self.append_log("[封锁] 失败记录中选中 %d 个地址，新增 %d 个，跳过 %d 个" % (len(ips), added, skipped))
-        self.fail_tip.setText("已处理 %d 个地址：新增封锁 %d 个，跳过 %d 个。" % (len(ips), added, skipped))
+        self.append_log("[封锁] 失败记录中选中 %d 个地址，新增 %d 个，跳过 %d 个" % (
+            len(safe_ips), added, skipped + len(unsafe)))
+        self.fail_tip.setText("已处理 %d 个地址：新增封锁 %d 个，跳过 %d 个。" % (
+            len(ips), added, skipped + len(unsafe)))
 
     def import_evtx(self):
         path, _ = QFileDialog.getOpenFileName(self, "选择事件日志文件", "",
@@ -622,6 +686,9 @@ class App(QMainWindow):
             self.chk_auto.setChecked(bool(auto.get("enabled", True)))
             self.edit_attempts.setText(str(auto.get("attempts", 10)))
             self.edit_minutes.setText(str(auto.get("minutes", 5)))
+            self.chk_account.setChecked(bool(auto.get("guard_account", True)))
+            self.edit_account_attempts.setText(str(auto.get("account_attempts", 5)))
+            self.edit_account_minutes.setText(str(auto.get("account_minutes", 10)))
             self.chk_expiry.setChecked(bool(auto.get("expiry", True)))
             self.edit_expiry_value.setText(str(auto.get("days", 1)))
             self.chk_dos.setChecked(bool(dos.get("enabled", False)))
@@ -675,6 +742,10 @@ class App(QMainWindow):
         auto_on = self.chk_auto.isChecked()
         self.edit_attempts.setEnabled(auto_on)
         self.edit_minutes.setEnabled(auto_on)
+        self.chk_account.setEnabled(auto_on)
+        account_on = auto_on and self.chk_account.isChecked()
+        self.edit_account_attempts.setEnabled(account_on)
+        self.edit_account_minutes.setEnabled(account_on)
         self.chk_expiry.setEnabled(auto_on)
         expiry_on = auto_on and self.chk_expiry.isChecked()
         self.edit_expiry_value.setEnabled(expiry_on)
@@ -683,14 +754,19 @@ class App(QMainWindow):
         self.combo_iface.setEnabled(dos_on)
         self.edit_threshold.setEnabled(dos_on)
         self.edit_dos_minutes.setEnabled(dos_on)
+        if not core.is_admin():
+            for widget in self._settings_controls:
+                widget.setEnabled(False)
         self.update_status()
 
     def _setup_autosave(self):
         """设置项改动即保存，避免只改界面、忘记点“应用”。"""
-        for widget in (self.chk_auto, self.chk_expiry, self.chk_dos, self.chk_autostart):
+        for widget in (self.chk_auto, self.chk_account, self.chk_expiry, self.chk_dos,
+                       self.chk_autostart):
             widget.stateChanged.connect(lambda *_args: self.autosave_settings())
-        for edit in (self.edit_attempts, self.edit_minutes, self.edit_expiry_value,
-                     self.edit_threshold, self.edit_dos_minutes):
+        for edit in (self.edit_attempts, self.edit_minutes,
+                     self.edit_account_attempts, self.edit_account_minutes,
+                     self.edit_expiry_value, self.edit_threshold, self.edit_dos_minutes):
             edit.editingFinished.connect(self.autosave_settings)
         self.combo_iface.currentIndexChanged.connect(lambda _index: self.autosave_settings())
 
@@ -700,6 +776,9 @@ class App(QMainWindow):
 
     # ------------------------------------------------------------ 引擎
     def start_engine(self):
+        if os.environ.get("IPAB_PREVIEW") == "1":
+            self.append_log("预览模式：未启动安全日志监视和防火墙引擎")
+            return
         self.manager.start()
         self.append_log("程序已启动，等待登录失败事件")
         if self.store.load_note:
@@ -764,6 +843,8 @@ class App(QMainWindow):
         block_count = self.store.count("block")
         sync = self.manager.sync_status()
         parts = ["自动封锁" + ("运行中" if cfg.get("enabled") else "已停用")]
+        if cfg.get("enabled") and cfg.get("guard_account", True):
+            parts.append("账户保护运行中")
         if dos_cfg.get("enabled"):
             parts.append("DoS 保护运行中")
         parts.append("已封锁 %d 个地址" % block_count)
@@ -826,10 +907,63 @@ class App(QMainWindow):
             raise ValueError("%s 请输入 %d-%d 之间的整数" % (label, low, high))
         return value
 
+    def _needs_initial_recovery(self) -> bool:
+        """配置文件缺失/首次运行且内存里没有封锁名单时，先认领现有防火墙。"""
+        return self.store.config_missing() and not self.store.entries("block")
+
+    def _ensure_initial_recovery(self):
+        """任何会首次创建配置的写操作前，先认领旧规则；无法确认则暂停。"""
+        if not self._needs_initial_recovery():
+            return True, ""
+        if core.is_admin():
+            try:
+                self.manager.reconcile()
+            except Exception as exc:
+                self.append_log("[警告] 首次运行恢复防火墙规则失败：%s" % exc)
+        if not self._needs_initial_recovery():
+            return True, ""
+        try:
+            rules, meta_error = core.firewall_rules_metadata()
+        except Exception as exc:
+            return False, "读取防火墙规则失败：%s" % exc
+        if rules is None or rules:
+            return False, ("配置文件缺失且防火墙仍有 IPAutoBlock 规则或状态未知，"
+                           "已暂停修改名单：%s" % (meta_error or "请先恢复配置"))
+        return True, ""
+
     def save_settings(self, quiet: bool) -> bool:
+        if not self.store.load_ok:
+            self._settings_error = "配置未成功加载，已暂停保存；请先修复或恢复 config.json"
+            self.update_status()
+            if not quiet:
+                QMessageBox.warning(self, "配置异常", self._settings_error)
+            return False
+        if not core.is_admin():
+            self._settings_error = "需要管理员权限才能修改设置"
+            self.update_status()
+            # 回退界面，避免标准用户看到“已改但没保存”的假象。
+            self.load_vars()
+            self.sync_states()
+            if not quiet:
+                QMessageBox.warning(self, "权限不足", self._settings_error)
+            return False
+        if self._needs_initial_recovery():
+            # 首次运行还没有 config.json：先让 Manager 认领防火墙里可能存在的
+            # 旧规则，避免用户先改设置时用空 block 创建配置，下次启动清掉保护。
+            ready, reason = self._ensure_initial_recovery()
+            if not ready:
+                self._settings_error = "首次运行尚未完成防火墙规则认领，已暂停保存：%s" % reason
+                self.update_status()
+                if not quiet:
+                    QMessageBox.warning(self, "配置尚未就绪", self._settings_error)
+                return False
         try:
             attempts = self._read_int(self.edit_attempts, "尝试登录次数", *core.LIMITS["attempts"])
             minutes = self._read_int(self.edit_minutes, "几分钟内", *core.LIMITS["minutes"])
+            account_attempts = self._read_int(self.edit_account_attempts, "同一账户失败",
+                                              *core.LIMITS["account_attempts"])
+            account_minutes = self._read_int(self.edit_account_minutes, "统计分钟",
+                                             *core.LIMITS["account_minutes"])
             expiry_days = self._read_int(self.edit_expiry_value, "封锁时长（天）",
                                          *core.LIMITS["days"])
             threshold = self._read_int(self.edit_threshold, "并发连接阈值",
@@ -850,6 +984,9 @@ class App(QMainWindow):
             "minutes": minutes,
             "expiry": self.chk_expiry.isChecked(),
             "days": expiry_days,
+            "guard_account": self.chk_account.isChecked(),
+            "account_attempts": account_attempts,
+            "account_minutes": account_minutes,
         }
         new_dos = {
             "enabled": self.chk_dos.isChecked(),
@@ -860,23 +997,38 @@ class App(QMainWindow):
         new_autostart = self.chk_autostart.isChecked()
 
         with self.store.lock:
+            previous_auto = self.store.data.get("auto")
+            previous_dos = self.store.data.get("dos")
             previous_autostart = bool(self.store.data.get("autostart"))
-            changed = (self.store.data.get("auto") != new_auto
-                       or self.store.data.get("dos") != new_dos
+            changed = (previous_auto != new_auto
+                       or previous_dos != new_dos
                        or previous_autostart != new_autostart)
             if changed:
                 self.store.data["auto"] = new_auto
                 self.store.data["dos"] = new_dos
                 self.store.data["autostart"] = new_autostart
-                self.store.save()
+                try:
+                    self.store.save()
+                except Exception as exc:
+                    self.store.data["auto"] = previous_auto
+                    self.store.data["dos"] = previous_dos
+                    self.store.data["autostart"] = previous_autostart
+                    self._settings_error = "设置保存失败：%s" % exc
+                    self.update_status()
+                    if not quiet:
+                        QMessageBox.warning(self, "设置保存失败", self._settings_error)
+                    return False
 
         if changed and previous_autostart != new_autostart:
             self.apply_autostart(new_autostart)
         if changed:
             self.manager.watcher.wake.set()
             if not quiet:
-                self.append_log("设置已应用：%d 次失败 / %d 分钟，封锁 %s" % (
-                    attempts, minutes, "%d 天" % expiry_days
+                guard = ("，账户保护 %d 次 / %d 分钟" % (account_attempts, account_minutes)
+                         if self.chk_account.isChecked() else "，账户保护已关闭")
+                self.append_log("设置已应用：%d 次失败 / %d 分钟%s，封锁 %s" % (
+                    attempts, minutes, guard,
+                    "%d 天" % expiry_days
                     if self.chk_expiry.isChecked() else "永久"))
         self.sync_states()
         return True
@@ -899,14 +1051,20 @@ class App(QMainWindow):
     def autostart_result(self, payload):
         enable, ok, msg = payload
         self._autostart_busy = False
-        self.chk_autostart.setEnabled(True)
+        self.chk_autostart.setEnabled(core.is_admin())
         if ok:
             self.append_log("[信息] 开机自启动已%s" % ("启用" if enable else "停用"))
             return
         # 系统任务设置失败时回滚配置和勾选状态，避免“显示启用、实际未启用”。
         with self.store.lock:
             self.store.data["autostart"] = not enable
-            self.store.save()
+            if self._needs_initial_recovery():
+                self.append_log("[警告] 配置缺失且封锁名单为空，已暂缓写回开机自启动状态")
+            else:
+                try:
+                    self.store.save()
+                except Exception as exc:
+                    self.append_log("[警告] 回滚开机自启动配置失败：%s" % exc)
         self._loading = True
         try:
             self.chk_autostart.setChecked(not enable)
@@ -921,6 +1079,32 @@ class App(QMainWindow):
         self.store.reload()
         self.load_vars()
         self.sync_states()
+        if not self.store.load_ok:
+            self.append_log("[警告] 配置仍未通过校验：%s；已暂停防火墙校准"
+                            % (self.store.load_error or "未知错误"))
+            if not self._closing:
+                QMessageBox.warning(self, "配置无法读取",
+                                    "配置仍有问题，已暂停写配置和防火墙校准：\n%s"
+                                    % (self.store.load_error or self.store.load_note or "未知错误"))
+            return
+        if not core.is_admin():
+            self.manager.watcher.wake.set()
+            self.append_log("[提示] 配置已重新载入；标准用户不执行防火墙校准")
+            return
+        if self._needs_initial_recovery():
+            # 与首次保存/退出走同一套保护：config.json 被删除后点“重新载入”
+            # 不能把内存里的默认空名单直接写进防火墙，先认领旧规则。
+            ready, reason = self._ensure_initial_recovery()
+            if not ready:
+                self.append_log(
+                    "[警告] 配置缺失且防火墙仍有 IPAutoBlock 规则或状态未知，"
+                    "已暂停重新校准：%s" % reason)
+                return
+            if self._needs_initial_recovery():
+                self.append_log(
+                    "[提示] 配置文件缺失且防火墙没有 IPAutoBlock 规则，"
+                    "已暂缓创建空配置；修改设置或正常退出时会创建")
+                return
         self.manager.request_sync()
         self.manager.watcher.wake.set()
         if self.list_window is not None:
@@ -929,7 +1113,10 @@ class App(QMainWindow):
 
     def check_now(self):
         self.manager.watcher.wake.set()
-        self.manager.expire_due()
+        if core.is_admin():
+            self.manager.expire_due()
+        else:
+            self.append_log("[提示] 标准用户仅可查看，到期解封需要管理员权限")
         self.append_log("已触发立即检查")
 
     def focus_log(self):
@@ -991,6 +1178,8 @@ class App(QMainWindow):
         local = core.addr_hits_any(addr, self.manager.local_ips)
         if local:
             return "该条目包含本机地址 %s" % local
+        if not self.manager.local_ips_ready():
+            return "本机地址尚未确认，无法判断是否会切断本机网络"
         return ""
 
     def confirm_dangerous_block(self, addr: str, reason: str) -> bool:
@@ -1002,24 +1191,37 @@ class App(QMainWindow):
         return answer == QMessageBox.Yes
 
     def submit_new_entry(self, kind, addr, note, minutes):
+        if not self.store.load_ok:
+            return False, "配置未成功加载，已暂停修改名单；请先修复或恢复 config.json"
         try:
             addr = core.normalize_addr(addr)
         except core.AddrError as exc:
             return False, str(exc)
         if kind == "allow":
+            if not core.is_admin():
+                return False, "需要管理员权限才能修改允许名单"
+            if core.is_full_range(addr):
+                return False, "允许名单不能覆盖全部地址，否则自动封锁会完全失效"
             if self.store.find_entry("allow", addr):
                 return False, "该地址已在允许名单中"
+            ready, reason = self._ensure_initial_recovery()
+            if not ready:
+                return False, reason
             conflicts = [x for x in self.store.cfg["block"]
                          if x.get("addr") != addr and core.addr_overlap(x.get("addr", ""), addr)]
             if conflicts:
                 return False, ("该地址与现有封锁条目 %s 重叠；为避免白名单看似生效却仍被封锁，"
                                "请先删除或调整对应封锁条目" % conflicts[0].get("addr"))
-            if self.store.find_entry("block", addr):
+            removed_block = self.store.find_entry("block", addr)
+            try:
+                self.store.add_entry("allow", {"addr": addr, "note": note,
+                                               "added": core.now_str("%Y-%m-%d %H:%M")})
+            except Exception as exc:
+                return False, "配置保存失败：%s" % exc
+            if removed_block:
                 ok, msg = self.manager.unblock(addr)
                 if not ok:
-                    return False, msg
-            self.store.add_entry("allow", {"addr": addr, "note": note,
-                                           "added": core.now_str("%Y-%m-%d %H:%M")})
+                    self.append_log("[警告] 已加入允许名单，但解除旧封锁失败：%s" % msg)
             self.append_log("[允许] %s 已加入允许名单" % addr)
             self.manager.notify_change()
             return True, ""
@@ -1030,6 +1232,8 @@ class App(QMainWindow):
                     raise ValueError
             except (TypeError, ValueError):
                 return False, "非永久封锁必须填写大于 0 的时长"
+        if not core.is_admin():
+            return False, "需要管理员权限才能修改防火墙"
         # 先做"必然失败"的判断，避免为一个注定被拒绝的地址弹危险确认框。
         if self.manager.is_allowed(addr):
             return False, "该地址在允许名单中，请先从允许名单移除后再封锁"
@@ -1043,8 +1247,23 @@ class App(QMainWindow):
         return True, ""
 
     def remove_entry(self, kind, addr):
+        if not self.store.load_ok:
+            QMessageBox.warning(self, "配置异常",
+                                "配置未成功加载，已暂停修改名单；请先修复或恢复 config.json")
+            return False
         if kind == "allow":
-            self.store.remove_entry("allow", addr)
+            if not core.is_admin():
+                QMessageBox.warning(self, "权限不足", "需要管理员权限才能修改允许名单。")
+                return False
+            ready, reason = self._ensure_initial_recovery()
+            if not ready:
+                QMessageBox.warning(self, "已暂停修改", reason)
+                return False
+            try:
+                self.store.remove_entry("allow", addr)
+            except Exception as exc:
+                QMessageBox.warning(self, "保存失败", "配置保存失败：%s" % exc)
+                return False
             self.append_log("[允许] %s 已从允许名单移除" % addr)
             self.manager.notify_change()
         else:
@@ -1078,6 +1297,10 @@ class App(QMainWindow):
             return False, str(exc)
 
     def import_entries(self, kind, lines):
+        if not self.store.load_ok:
+            return 0, len([line for line in lines if line.strip() and not line.strip().startswith("#")])
+        if kind == "allow" and not core.is_admin():
+            return 0, len([line for line in lines if line.strip() and not line.strip().startswith("#")])
         parsed, failed = [], 0
         for raw in lines:
             line = raw.strip()
@@ -1104,12 +1327,20 @@ class App(QMainWindow):
             added, skipped = self.manager.block_many(entries)
             return len(added), failed + len(skipped) + unsafe
 
+        ready, reason = self._ensure_initial_recovery()
+        if not ready:
+            self.append_log("[错误] 批量导入允许名单已暂停：%s" % reason)
+            return 0, len([line for line in lines if line.strip() and not line.strip().startswith("#")])
         cfg = self.store.cfg
         allow_existing = {x.get("addr") for x in cfg["allow"]}
         block_entries = cfg["block"]
         candidates, seen = [], set()
+        removed_blocks = []
         for item in parsed:
             addr = item["addr"]
+            if core.is_full_range(addr):
+                failed += 1
+                continue
             if addr in allow_existing or addr in seen:
                 failed += 1
                 continue
@@ -1120,14 +1351,21 @@ class App(QMainWindow):
                 continue
             exact = self.store.find_entry("block", addr)
             if exact:
-                ok, _msg = self.manager.unblock(addr, silent=True, notify=False)
-                if not ok:
-                    failed += 1
-                    continue
+                # 先保存允许名单，成功后再解封；避免“解封成功、允许保存失败”
+                # 导致地址短暂暴露。解封失败则保留封锁（更安全）。
+                removed_blocks.append(exact)
             seen.add(addr)
             item["added"] = core.now_str("%Y-%m-%d %H:%M")
             candidates.append(item)
-        added = self.store.add_entries("allow", candidates)
+        try:
+            added = self.store.add_entries("allow", candidates)
+        except Exception as exc:
+            self.append_log("[错误] 批量导入允许名单保存失败：%s" % exc)
+            return 0, len([line for line in lines if line.strip() and not line.strip().startswith("#")])
+        for exact in removed_blocks:
+            ok, msg = self.manager.unblock(exact.get("addr", ""), silent=True, notify=False)
+            if not ok:
+                self.append_log("[警告] 允许名单已保存，但解除旧封锁失败：%s" % msg)
         if added:
             self.append_log("[允许] 批量导入 %d 个允许地址" % len(added))
         self.manager.notify_change()
@@ -1149,16 +1387,38 @@ class App(QMainWindow):
             return
         self._closing = True
         try:
-            self.store.save()
-        except Exception:
-            pass
+            if self.store.load_ok:
+                if self._needs_initial_recovery():
+                    # 首次运行（没有 config.json）时先做一次认领：如果防火墙里
+                    # 还留着旧的分片规则，直接保存空名单会在下次启动时清掉保护。
+                    ready, reason = self._ensure_initial_recovery()
+                    if ready:
+                        self.store.save()
+                    else:
+                        self.append_log(
+                            "[提示] 首次运行且防火墙仍有 IPAutoBlock 规则或状态未知，"
+                            "退出时不创建空配置：%s" % reason)
+                else:
+                    self.store.save()
+            else:
+                self.append_log("[警告] 配置加载失败，退出时不覆盖原 config.json")
+        except Exception as exc:
+            self.append_log("[警告] 退出时保存配置失败：%s" % exc)
         # 退出前可能要等最后一批防火墙变更写完，先给个提示，避免看起来像卡死。
         try:
             self.status_label.setText("正在退出：保存配置并同步防火墙…")
             QApplication.processEvents()
         except Exception:
             pass
-        self.manager.stop(flush_timeout=10)
+        try:
+            self.manager.stop(flush_timeout=10)
+        except Exception as exc:
+            self.append_log("[警告] 停止后台线程时出错：%s" % exc)
+        # 退出阶段不能再让任何后台线程开始新的防火墙写入：拿到写锁后一直持有到
+        # 进程结束。否则 join 超时的守护线程可能在 Qt 已关闭后继续改规则，
+        # 留下半套作用域。最多等待 60 秒，避免永久卡住退出。
+        if not self.manager._firewall_lock.acquire(timeout=60):
+            self.append_log("[警告] 退出时仍有防火墙写入未结束，已等待 60 秒")
         self._log_queue.put(None)
         self._log_thread.join(timeout=2)
         if self.list_window is not None:
@@ -1233,11 +1493,21 @@ def main():
 
     guard, exists = core.single_instance_guard()
     if exists:
-        for _ in range(10):
+        # 等旧实例退出；注意 exited 分支不能只依赖 another_instance_running：
+        # 旧实例退出后必须重新获取互斥量，否则新实例会在没有保护的情况下启动。
+        # 提权重启时旧实例要先保存配置并等待防火墙同步，给它更长的退出时间。
+        wait_seconds = 60 if "--wait-instance" in sys.argv[1:] else 15
+        for _ in range(max(1, int(wait_seconds / 0.4))):
             time.sleep(0.4)
             if not core.another_instance_running():
                 break
-        else:
+        if core.another_instance_running():
+            app = QApplication(sys.argv)
+            QMessageBox.information(None, "IP 自动封锁",
+                                    "程序已经在运行。\n请从系统托盘图标打开主界面。")
+            return
+        guard, exists = core.single_instance_guard()
+        if exists:
             app = QApplication(sys.argv)
             QMessageBox.information(None, "IP 自动封锁",
                                     "程序已经在运行。\n请从系统托盘图标打开主界面。")
